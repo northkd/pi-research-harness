@@ -26,6 +26,35 @@ const label = (name: string) => name;
 afterEach(cleanup);
 
 describe('research collaboration canvas', () => {
+  it('resolves unnamed peer sessions from plan tasks without exposing opaque titles', () => {
+    const from = '01a226dd-3fcd-7583-804a-ba3e3a416eeb';
+    const to = '01a226db-18fd-704e-8621-a44a351fc53d';
+    const clusters = makeClusters(3);
+    clusters[1]!.sessionExec.sessionId = from;
+    clusters[1]!.title = from;
+    clusters[1]!.assignedRole = 'geometry';
+    clusters[2]!.sessionExec.sessionId = to;
+    clusters[2]!.title = `#${to.slice(0, 6)}`;
+    const plans: CollaborationPlan[] = [{
+      id: 'plan-ba', parentSessionId: 's-0', tasks: [
+        { id: 'ba-neb', role: 'geometry', task: '任务名：Ba 分支 NEB 端点验证。只写指定目录。', status: 'running', sessionId: from },
+        { id: 'ba-static', role: 'inputs', task: '目标：Ba 分支静态输入检查。只写指定目录。', status: 'running', sessionId: to },
+        { id: from, role: 'review', task: from, status: 'queued' },
+      ],
+    }];
+    const view = render(<ResearchAgentCanvas clusters={clusters} plans={plans} mainSessionId="s-0"
+      communications={[{ id: 'peer', createdAt: '2026-11-24T06:00:00Z', from, to, kind: 'request', edgeKind: 'peer', sourceTaskId: 'ba-neb', targetTaskId: 'ba-static', targetPlanId: 'plan-ba', summary: `等待 ${to} 完成` }]}
+      stale={false} onAgent={vi.fn()} statusLabel={label} roleLabel={label} />);
+
+    expect(screen.getByRole('button', { name: '展开 Ba 分支 NEB 端点验证 下属节点' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '展开 Ba 分支静态输入检查 下属节点' })).toBeTruthy();
+    expect(screen.getByTestId('research-comm-feed').textContent).toContain('Ba 分支 NEB 端点验证');
+    expect(screen.getByTestId('research-comm-feed').textContent).toContain('Ba 分支静态输入检查');
+    fireEvent.click(screen.getByRole('button', { name: 'Plan 任务 review（Queued）' }));
+    expect(view.container.textContent).not.toMatch(/01a226|#[0-9a-f]{6}/i);
+    expect([...view.container.querySelectorAll('[title]')].map(node => node.getAttribute('title')).join(' ')).not.toMatch(/01a226/i);
+  });
+
   it('starts at 100%, preserves chosen zoom across updates and expands inline without switching scenes', () => {
     const props = { stale: false, onAgent: vi.fn(), statusLabel: label, roleLabel: label };
     const view = render(<ResearchAgentCanvas clusters={makeClusters()} {...props} />);

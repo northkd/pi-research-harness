@@ -87,15 +87,21 @@ export function createResearchCollaborationService(deps) {
   };
   const currentOf = state => state.tenures.find(row => row.id === state.currentTenureId && row.status === 'current');
   const sameScopeRow = (row, state) => row && row.cwd === state.cwd && !row.originDeviceId && !row.pluginHidden && !row.archiveOnEnd && (!state.ownerKey || localOwner(state.ownerKey) || row.principalOwner && JSON.stringify([row.principalOwner.iss, row.principalOwner.sub]) === state.ownerKey);
-  const snapshotOf = (row, tenure) => ({
-    ...(typeof row?.name === 'string' && row.name ? { title: row.name } : {}),
-    ...(typeof row?.model === 'string' && row.model ? { model: row.model } : {}),
-    ...(typeof provenance(row)?.role === 'string' ? { role: provenance(row).role } : {}),
-    ...(typeof row?.status === 'string' ? { status: row.status } : row?.archivedAt ? { status: 'ended' } : {}),
-    ...(row?.id === tenure?.mainSessionId ? { origin: 'user-selected' } : provenance(row) && ID.test(provenance(row).parentSessionId ?? '') && provenance(row).workflowCwd === row?.cwd
-      ? { origin: 'agent-dispatch', parentSessionId: provenance(row).parentSessionId }
-      : membership(row)?.via === 'manual' ? { origin: 'manual-join' } : {}),
-  });
+  const snapshotOf = (row, tenure) => {
+    const p = provenance(row);
+    const task = typeof p?.task === 'string' ? p.task.trim().replace(/[^\S\n]+/g, ' ').slice(0, 160).trimEnd() : '';
+    return {
+      ...(typeof row?.name === 'string' && row.name ? { title: row.name } : {}),
+      ...(typeof row?.model === 'string' && row.model ? { model: row.model } : {}),
+      ...(typeof p?.role === 'string' ? { role: p.role } : {}),
+      ...(task ? { task } : {}),
+      ...(typeof p?.taskId === 'string' && p.taskId ? { taskId: p.taskId } : {}),
+      ...(typeof row?.status === 'string' ? { status: row.status } : row?.archivedAt ? { status: 'ended' } : {}),
+      ...(row?.id === tenure?.mainSessionId ? { origin: 'user-selected' } : p && ID.test(p.parentSessionId ?? '') && p.workflowCwd === row?.cwd
+        ? { origin: 'agent-dispatch', parentSessionId: p.parentSessionId }
+        : membership(row)?.via === 'manual' ? { origin: 'manual-join' } : {}),
+    };
+  };
 
   /** Membership follows explicit provenance only. A new selection never turns
    * same-folder conversations into children or rewrites old tenure ownership. */

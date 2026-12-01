@@ -198,7 +198,7 @@ test('subagent tools are never blocked before plan/atomic, on status unavailable
   const unavailable = fixture({ collaborator: false, assignment: null }, async () => { throw new Error('service offline'); }, root);
   const terminal = fixture({ decisionRequired: false, assignment: { planId: 'p1', taskId: 't1', status: 'completed' } }, undefined, root);
   for (const f of [pendingDecision, unavailable, terminal]) {
-    for (const toolName of ['subagent', 'Agent', 'SubagentWorkflow', 'subagent_supervisor', 'subagents_enable']) {
+    for (const toolName of ['subagent', 'subagent_fanout', 'Agent', 'SubagentWorkflow', 'subagent_supervisor', 'subagents_enable']) {
       assert.equal(await f.emit('tool_call', { toolName }), undefined, toolName);
     }
   }

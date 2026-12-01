@@ -19,6 +19,21 @@ function instance(key: string, childRunId: string): ResearchAgentInstance {
 afterEach(() => { cleanup(); map.clear(); navigate.mockClear(); vi.unstubAllGlobals(); });
 
 describe("ResearchAgentDetail", () => {
+  it("labels an unnamed session in details and correction receipts while routing to its real ID", async () => {
+    const uuid = "01a226dd-3fcd-7583-804a-ba3e3a416eeb";
+    const execution: ResearchExecution = { id: `session-${uuid}`, sessionId: uuid, prompt: "目标：Ba 端点验证。", kind: "pi-session",
+      status: "idle", source: "workflow-record", evidence: [] };
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ success: true, transmitted: true })));
+    vi.stubGlobal("fetch", fetcher);
+    const { container } = render(<ResearchAgentDetail role={role} instances={[]} executions={[execution]} onClose={vi.fn()} />);
+    expect(screen.getByTestId("research-correction-target").textContent).toContain("Ba 端点验证");
+    fireEvent.change(screen.getByRole("textbox", { name: "纠偏指令草稿" }), { target: { value: "请复核" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送纠偏" }));
+    await waitFor(() => expect(screen.getByText(/已提交到目标会话/)).toBeTruthy());
+    expect(fetcher).toHaveBeenCalledWith(`/api/session/${uuid}/prompt`, expect.anything());
+    expect(container.textContent).not.toContain("01a226");
+    expect(container.querySelector('[title*="01a226"]')).toBeNull();
+  });
   it("shows configuration without manufacturing an unobserved instance", () => {
     render(<ResearchAgentDetail role={role} instances={[]} onClose={vi.fn()} />);
     expect(screen.getByTestId("research-agent-unstarted").textContent).toContain("暂无可验证运行记录");

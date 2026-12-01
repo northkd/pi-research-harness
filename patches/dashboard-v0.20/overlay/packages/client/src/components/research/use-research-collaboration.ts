@@ -4,7 +4,7 @@ import type { ServerToBrowserMessage } from "@blackbelt-technology/pi-dashboard-
 import { useApiBase } from "../../lib/api/api-context.js";
 
 export interface CollaborationLimits { maxMultiAgents: number; maxSubagents: number }
-export interface CollaborationMember { title?: string; role?: string; model?: string; status?: string; parentSessionId?: string }
+export interface CollaborationMember { title?: string | null; role?: string; task?: string; taskId?: string; model?: string; status?: string; parentSessionId?: string }
 export interface CollaborationTenure {
   id: string; ordinal: number; mainSessionId: string; status: "current" | "historical" | "removed";
   startedAt: string; endedAt?: string;
@@ -68,6 +68,7 @@ export interface CollaborationCommunicationItem {
   sourceTaskId?: string | null;
   targetTaskId?: string | null;
   sourceRole?: string | null;
+  targetRole?: string | null;
   targetPlanId?: string | null;
   summary: string;
   evidence?: string[];

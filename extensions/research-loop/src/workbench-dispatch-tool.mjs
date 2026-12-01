@@ -6,7 +6,7 @@ import { projectDispatchContext } from './dispatch-context.mjs';
 
 const SAFE_READS = new Set(['read', 'grep', 'find', 'ls', 'web_search', 'fetch_content']);
 const COORDINATION = new Set(['ask_user', 'ask_user_question', 'research_communication']);
-const SUBAGENT_TOOLS = new Set(['subagent', 'subagent_supervisor', 'subagents_enable', 'Agent', 'SubagentWorkflow']);
+const SUBAGENT_TOOLS = new Set(['subagent', 'subagent_fanout', 'subagent_supervisor', 'subagents_enable', 'Agent', 'SubagentWorkflow']);
 const LOOP_COORDINATION = new Set(['status', 'log', 'report']);
 // Status contains bounded task lists plus one prerequisite receipt set.
 // Keep a finite cap that includes worst-case JSON escaping as well as UTF-8.
@@ -235,6 +235,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
     description: 'Schedule an explicit approved research task plan. The lead decomposes the initial scope and obtains user confirmation; branch owners autonomously plan their later children within that scope. plan schedules a dependency graph of 1-64 tasks. delegate optionally introduces a coordinator when useful. pause stops new launches while in-flight work finishes; resume restarts that queue. Reports, scientific acceptance and process exit stay separate.',
     promptSnippet: 'The lead confirms the initial plan once; branch owners schedule later work and use research_communication for durable help and results.',
     promptGuidelines: [
+      'Batch-First: for two or more independent files, directories, logs, scripts or review angles, use subagent_fanout for one same-role batch. It selects the tier model and bounds concurrency by available memory. Native subagent({ workflow: "parallel", args: { tasks } }) also supports parallel work. Substantive code edits trigger a background read-only reviewer at settlement.',
       'The lead is the user-facing research owner. Decompose the initial work, present it for confirmation, then submit plan. Do not insert a mandatory coordinator between the lead and branches.',
       'Submit the initial plan directly: this tool owns the one native confirmation for the frozen goal. Do not ask_user to confirm the same plan beforehand. Later in-scope plans, replacements and branch decomposition reuse that goal approval, including after reload.',
       'Branch owners choose subsequent decomposition and roles within their inherited task and permissions; do not send each ordinary child launch back to the user or lead for approval.',
@@ -246,6 +247,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
       'Default replies contain bounded summaries and evidence references, never whole child transcripts. Unchanged status is acknowledged briefly; refresh:true returns the current summary after compaction if needed.',
       'Report completed/failed/blocked only for your own assignment with an accurate summary and relative evidence paths. Child failures cannot be hidden behind completed. HARD RULE: when blocked by missing permissions, coordination questions, or temporary/recoverable resource issues, send research_communication (action="send", kind="request", to="parent") and wait in active state for parent reply — do NOT prematurely submit report(status="blocked").',
       'To resume or supplement any non-active task (blocked, failed, completed, or recovery-required) inside the original child session instead of creating a new agent, call research_dispatch action="reopen" with planId and taskId (or send a downward request/reply/decision to that child via research_communication). You may still set concurrency:1 when conserving memory.',
+      'research_dispatch (formal Multi-Agent DAG) and pi-subagents subagent (scout/worker/reviewer/evidence-auditor) are complementary, not mutually exclusive: even after dispatching a plan or inside an atomic/child branch, proactively invoke subagent with an explicit tier model for multi-file/log recon (scout), isolated fixes/checks (worker), and independent post-edit diff/evidence review (reviewer/evidence-auditor).',
       'Respect the original user scope, explicit no-delegate/no-export restrictions and inherited permissions.',
     ],
     parameters: {

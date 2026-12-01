@@ -105,7 +105,7 @@ const COMMUNICATION_CONTROLS = new Set(['send', 'pending', 'ack', 'reply', 'repo
 const COMMUNICATION_OBSERVATIONS = new Set(['pending', 'ack', 'status']);
 const dispatchPlan = (name, input) => name === 'research_dispatch' && ['plan', 'delegate'].includes(input?.action);
 const CONTROL_ACTIONS = new Set(['status', 'debug.run', 'children.list', 'guide', 'list', 'models', 'mission.show', 'mission.list', 'interrupt', 'stop']);
-const SUBAGENT_TOOLS = new Set(['subagent', 'subagent_supervisor', 'subagents_enable', 'Agent', 'SubagentWorkflow']);
+const SUBAGENT_TOOLS = new Set(['subagent', 'subagent_fanout', 'subagent_supervisor', 'subagents_enable', 'Agent', 'SubagentWorkflow']);
 export function isSubagentTool(name) { return SUBAGENT_TOOLS.has(name); }
 export function humanChannel(toolName) { return HUMAN.has(toolName); }
 export function coordinationTool(name, input = {}) { return name === 'research_communication' && COMMUNICATION_CONTROLS.has(input.action); }

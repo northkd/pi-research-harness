@@ -177,6 +177,7 @@ export function createResearchCommunicationService(deps) {
       to: peer.sessionId ?? peer.taskId, senderParentId: context.plan.parentSessionId, edgeKind: 'peer',
       sourceTaskId: context.task.taskId, sourceRole: context.task.role, targetPlanId: context.plan.id,
       targetTaskId: peer.taskId, tenureId: context.plan.tenureId ?? null, peerPair: pair,
+      ...(peer.role ? { targetRole: peer.role } : {}),
       ...(broadcast ? { broadcast: true } : {}), ...(peer.state === 'queued' ? { deferredToQueued: true } : {}),
       ...(peer.sessionId ? { boundAt: now().toISOString() } : {}),
       kind, summary: body.summary, evidence, ...(original ? { replyTo: original.id } : {}),
@@ -526,25 +527,29 @@ export function createResearchCommunicationService(deps) {
       .filter(row => row.cwd === cwd && row.ownerKey === ownerKey)
       .sort((a, b) => Date.parse(a.createdAt ?? 0) - Date.parse(b.createdAt ?? 0))
       .slice(-Math.max(1, Math.min(200, Number(limit) || 60)))
-      .map(row => ({
-        id: row.id,
-        from: row.from,
-        to: row.to,
-        kind: row.kind,
-        ...(row.status ? { status: row.status } : {}),
-        edgeKind: row.edgeKind === 'peer' ? 'peer' : 'parent-child',
-        ...(row.broadcast === true ? { broadcast: true } : {}),
-        ...(row.sourceTaskId ? { sourceTaskId: row.sourceTaskId } : {}),
-        ...(row.targetTaskId ? { targetTaskId: row.targetTaskId } : {}),
-        ...(row.sourceRole ? { sourceRole: row.sourceRole } : {}),
-        ...(row.targetPlanId ? { targetPlanId: row.targetPlanId } : {}),
-        summary: row.summary,
-        evidence: Array.isArray(row.evidence) ? row.evidence.slice(0, 8) : [],
-        resolved: !!row.resolvedBy,
-        peerSettled: peerSettled(row),
-        ...(row.replyTo ? { replyTo: row.replyTo } : {}),
-        createdAt: row.createdAt,
-      })),
+      .map(row => {
+        const targetRole = row.targetRole ?? (row.edgeKind === 'peer' ? peerTask(row.targetPlanId, row.targetTaskId)?.role : undefined);
+        return {
+          id: row.id,
+          from: row.from,
+          to: row.to,
+          kind: row.kind,
+          ...(row.status ? { status: row.status } : {}),
+          edgeKind: row.edgeKind === 'peer' ? 'peer' : 'parent-child',
+          ...(row.broadcast === true ? { broadcast: true } : {}),
+          ...(row.sourceTaskId ? { sourceTaskId: row.sourceTaskId } : {}),
+          ...(row.targetTaskId ? { targetTaskId: row.targetTaskId } : {}),
+          ...(row.sourceRole ? { sourceRole: row.sourceRole } : {}),
+          ...(targetRole ? { targetRole } : {}),
+          ...(row.targetPlanId ? { targetPlanId: row.targetPlanId } : {}),
+          summary: row.summary,
+          evidence: Array.isArray(row.evidence) ? row.evidence.slice(0, 8) : [],
+          resolved: !!row.resolvedBy,
+          peerSettled: peerSettled(row),
+          ...(row.replyTo ? { replyTo: row.replyTo } : {}),
+          createdAt: row.createdAt,
+        };
+      }),
     dispose: () => { disposed = true; },
   };
 }

@@ -14,6 +14,7 @@ import {
 import { Icon } from "@mdi/react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { cleanTaskHeadline, readableLabel } from "./research-agent-labels.js";
 import {
   humanPlanTitle,
   planTaskStatusMeta,
@@ -95,11 +96,8 @@ function hasPendingDeps(plan: CollaborationPlan, task: CollaborationPlanTask): b
 
 /** Extract a concise human-readable one-line step title (Claude Code / Codex style). */
 function oneLineStepTitle(task: CollaborationPlanTask, linkedTitle: string | null): string {
-  if (linkedTitle && linkedTitle.trim()) return linkedTitle.trim();
-  const normalized = (task.task || "").replace(/\s+/g, " ").trim();
-  if (!normalized) return task.role || task.id;
-  const firstSentence = normalized.split(/(?:[。！？\n]|(?:\.\s+))/)[0]?.trim() || normalized;
-  return firstSentence.length > 64 ? `${firstSentence.slice(0, 61)}…` : firstSentence;
+  const title = readableLabel(linkedTitle) || cleanTaskHeadline(task) || readableLabel(task.role) || readableLabel(task.id) || "协作 Agent";
+  return title.length > 64 ? `${title.slice(0, 61)}…` : title;
 }
 
 /** Extract a concise one-line excerpt for blocked/failed reason preview. */
@@ -180,7 +178,8 @@ export function ResearchPlanTodoPanel({
     const map: Record<string, string> = {};
     for (const tenure of snapshot?.tenures ?? []) {
       for (const [sid, snap] of Object.entries(tenure.snapshots ?? {})) {
-        if (snap?.title) map[sid] = snap.title;
+        const title = readableLabel(snap?.title);
+        if (title) map[sid] = title;
       }
     }
     return map;
@@ -317,14 +316,7 @@ export function ResearchPlanTodoPanel({
   const queuedIds = queuedTasks.map(t => t.id);
   const queueRevision = plan.revision ?? 1;
 
-  const sessionTitle = (sessionId?: string) => {
-    if (!sessionId) return null;
-    for (let i = snapshot.tenures.length - 1; i >= 0; i--) {
-      const title = snapshot.tenures[i]!.snapshots[sessionId]?.title;
-      if (title) return title;
-    }
-    return null;
-  };
+  const sessionTitle = (sessionId?: string) => sessionId ? sessionTitleMap[sessionId] ?? null : null;
 
   const toggleExpand = (taskId: string) => {
     setExpandedTaskIds(prev => {
@@ -428,7 +420,7 @@ export function ResearchPlanTodoPanel({
             <span>任务清单</span>
             {ownerTenure && <span>· 批次 #{ownerTenure.ordinal}</span>}
           </div>
-          <h2 id={titleId} className="mt-0.5 truncate text-[15px] font-semibold leading-snug text-[var(--text-primary)]" title={plan.clientPlanId || plan.id}>
+          <h2 id={titleId} className="mt-0.5 truncate text-[15px] font-semibold leading-snug text-[var(--text-primary)]" title={humanPlanTitle(plan, sessionTitleMap)}>
             {humanPlanTitle(plan, sessionTitleMap)}
           </h2>
           <div className="mt-1.5 flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
@@ -704,7 +696,10 @@ export function ResearchPlanTodoPanel({
                         <span>
                           角色：<strong className="font-mono text-[var(--text-secondary)]">{task.role}</strong>
                           {task.dependsOn && task.dependsOn.length > 0 && (
-                            <> · 依赖：<span className="font-mono">{task.dependsOn.join(", ")}</span></>
+                            <> · 依赖：<span className="font-mono">{task.dependsOn.map(id => {
+                              const dependency = plan.tasks.find(step => step.id === id);
+                              return readableLabel(id) || (dependency && oneLineStepTitle(dependency, sessionTitle(dependency.sessionId))) || "前置任务";
+                            }).join(", ")}</span></>
                           )}
                         </span>
                         {task.sessionId && onInspectSession && (
@@ -723,7 +718,7 @@ export function ResearchPlanTodoPanel({
                         <div>
                           <p className="text-[10.5px] font-medium text-[var(--text-tertiary)]">任务说明</p>
                           <p className="mt-0.5 whitespace-pre-wrap break-words leading-relaxed text-[var(--text-secondary)]">
-                            {task.task}
+                            {readableLabel(task.task) || headline}
                           </p>
                         </div>
                       )}

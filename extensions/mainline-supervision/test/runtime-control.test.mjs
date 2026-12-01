@@ -67,6 +67,7 @@ test('low memory permits durable plan registration while immediate computation r
   }
   for (const call of [
     event('subagent', { agent: 'research-numerics', task: 'Compute now' }),
+    event('subagent_fanout', { role: 'worker', tasks: ['Fix script A', 'Fix script B'] }),
     event('Agent', { subagent_type: 'Explore', prompt: 'Inspect' }),
     event('SubagentWorkflow', { scriptPath: 'check.js' }),
   ]) {

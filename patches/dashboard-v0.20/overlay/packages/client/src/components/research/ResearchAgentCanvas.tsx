@@ -18,6 +18,7 @@ import {
 } from "./research-plan-topology.js";
 import { ResearchMainPlanProgress } from "./ResearchPlanProgressBar.js";
 import { ResearchCommunicationFeed } from "./ResearchCommunicationFeed.js";
+import { buildPlanLabelLookups, cleanTaskHeadline, readableLabel, resolveAgentLabel } from "./research-agent-labels.js";
 import type { CollaborationCommunicationItem, CollaborationPlan } from "./use-research-collaboration.js";
 
 export interface CanvasRoleGroup {
@@ -29,6 +30,7 @@ export interface CanvasRoleGroup {
 export interface CanvasSessionCluster {
   sessionExec: ResearchExecution;
   title: string;
+  sessionTitle?: string | null;
   roleObj: ConfiguredRole;
   isCaptain: boolean;
   childSubs: ResearchExecution[];
@@ -49,6 +51,9 @@ interface Props {
   plans?: CollaborationPlan[];
   communications?: CollaborationCommunicationItem[];
   sessionTitles?: Record<string, string>;
+  sessionRoles?: Record<string, string>;
+  sessionTaskLabels?: Record<string, string>;
+  sessionTaskIds?: Record<string, string>;
   mainSessionId?: string | null;
   showPlanGate?: boolean;
   highlightedPlanId?: string | null;
@@ -249,10 +254,13 @@ function orthogonalDownPath(parent: CanvasNode, child: CanvasNode): string {
 }
 
 export function ResearchAgentCanvas({
-  clusters,
+  clusters: inputClusters,
   plans,
   communications = [],
   sessionTitles,
+  sessionRoles: suppliedSessionRoles,
+  sessionTaskLabels: suppliedSessionTaskLabels,
+  sessionTaskIds: suppliedSessionTaskIds,
   mainSessionId,
   showPlanGate = false,
   highlightedPlanId = null,
@@ -298,23 +306,51 @@ export function ResearchAgentCanvas({
     [communications],
   );
   const mergedSessionTitles = useMemo(() => {
-    const map: Record<string, string> = { ...(sessionTitles ?? {}) };
-    for (const cluster of clusters) {
-      const sid = cluster.sessionExec.sessionId ?? cluster.sessionExec.id;
-      if (sid && cluster.title) map[sid] = cluster.title;
-    }
-    return map;
-  }, [clusters, sessionTitles]);
-  const taskLabels = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const plan of plans ?? []) {
-      for (const task of plan.tasks ?? []) {
-        const head = (task.task ?? "").split(/[｜|。\n]/)[0]?.trim();
-        map[task.id] = head || task.role || task.id;
-      }
+    for (const [sid, title] of Object.entries(sessionTitles ?? {})) {
+      const label = readableLabel(title);
+      if (label) map[sid] = label;
+    }
+    for (const cluster of inputClusters) {
+      const sid = cluster.sessionExec.sessionId ?? cluster.sessionExec.id;
+      const title = readableLabel(cluster.sessionTitle === undefined ? cluster.title : cluster.sessionTitle);
+      if (sid && title) map[sid] = title;
     }
     return map;
-  }, [plans]);
+  }, [inputClusters, sessionTitles]);
+  const labelLookups = useMemo(() => {
+    const planLookups = buildPlanLabelLookups(plans ?? []);
+    const sessionTaskLabels = { ...suppliedSessionTaskLabels, ...planLookups.sessionTaskLabels };
+    const sessionTaskIds = { ...suppliedSessionTaskIds, ...planLookups.sessionTaskIds };
+    const sessionRoles = { ...suppliedSessionRoles, ...planLookups.sessionRoles };
+    for (const cluster of inputClusters) {
+      const sid = cluster.sessionExec.sessionId ?? cluster.sessionExec.id;
+      const role = readableLabel(cluster.assignedRole ?? cluster.sessionExec.role);
+      const task = cleanTaskHeadline({ task: cluster.workflowDuty ?? cluster.sessionExec.prompt ?? "" });
+      const taskId = readableLabel(cluster.planTaskId);
+      if (role && !sessionRoles[sid]) sessionRoles[sid] = role;
+      if (task && !sessionTaskLabels[sid]) sessionTaskLabels[sid] = task;
+      if (taskId && !sessionTaskIds[sid]) sessionTaskIds[sid] = taskId;
+    }
+    return {
+      ...planLookups,
+      mainSessionId: mainSessionId ?? inputClusters.find(cluster => cluster.isCaptain)?.sessionExec.sessionId,
+      sessionTitles: mergedSessionTitles,
+      sessionTaskLabels,
+      sessionTaskIds,
+      sessionRoles,
+    };
+  }, [inputClusters, plans, mainSessionId, mergedSessionTitles, suppliedSessionTaskLabels, suppliedSessionTaskIds, suppliedSessionRoles]);
+  const clusters = useMemo(() => inputClusters.map(cluster => ({
+    ...cluster,
+    sessionTitle: mergedSessionTitles[cluster.sessionExec.sessionId ?? cluster.sessionExec.id] || null,
+    title: resolveAgentLabel(labelLookups, {
+      sessionId: cluster.sessionExec.sessionId ?? cluster.sessionExec.id,
+      planId: cluster.planId,
+      taskId: cluster.planTaskId,
+      role: cluster.assignedRole ?? cluster.sessionExec.role,
+    }),
+  })), [inputClusters, labelLookups]);
 
   const endedCount = useMemo(
     () => clusters.filter(cluster => !cluster.isCaptain && ENDED_STATUSES.has(cluster.sessionExec.status)).length,
@@ -661,10 +697,10 @@ export function ResearchAgentCanvas({
       : parentCluster
       ? parentCluster.title
       : isAgentCreated
-      ? cluster.creatorLabel && !["用户", "父会话", "主agent"].includes(cluster.creatorLabel)
-        ? `${cluster.creatorLabel}（未载入）`
+      ? readableLabel(cluster.creatorLabel) && !["用户", "父会话", "主agent"].includes(cluster.creatorLabel!)
+        ? `${readableLabel(cluster.creatorLabel)}（未载入）`
         : creatorId
-        ? `${creatorId}（未载入）`
+        ? `${readableLabel(creatorId) || resolveAgentLabel(labelLookups, { sessionId: creatorId })}（未载入）`
         : "父会话未载入"
       : cluster.creatorLabel;
     let sessionDepth = 0;
@@ -942,7 +978,7 @@ export function ResearchAgentCanvas({
             className="research-fleet-card-body focus-ring !justify-between !py-2"
           >
             <span className="flex min-w-0 items-center gap-1.5">
-              <span className="min-w-0 flex-1 truncate text-[11.5px] font-semibold text-[var(--text-primary)]" title={rawPlan.clientPlanId || rawPlan.id}>
+              <span className="min-w-0 flex-1 truncate text-[11.5px] font-semibold text-[var(--text-primary)]" title={plan.label}>
                 Plan · {plan.label}
               </span>
               <span className="shrink-0 font-mono text-[9px] text-[var(--text-tertiary)]">
@@ -979,10 +1015,11 @@ export function ResearchAgentCanvas({
     const taskKey = `${planId}:${task.id}`;
     const isExpanded = expandedTaskIds.has(taskKey);
     const parentPlan = filteredPlans.find(plan => plan.id === planId);
+    const taskHeadline = resolveAgentLabel(labelLookups, { sessionId: task.sessionId, planId, taskId: task.id, role: task.role });
     const taskMeta = planTaskStatusMeta(task.rawStatus);
     const isIncompleteEnded = taskMeta.tone === "blocked" || taskMeta.tone === "failed";
     const waitLabel = isIncompleteEnded
-      ? task.error || task.summary || taskMeta.label
+      ? readableLabel(task.error) || readableLabel(task.summary) || taskMeta.label
       : task.state === "ended"
       ? "Ended"
       : TREE_WAIT_TEXT[task.waitingReason ?? ""] ?? "Queued";
@@ -1014,14 +1051,14 @@ export function ResearchAgentCanvas({
             data-work-state={task.state}
             data-task-status={task.rawStatus}
             aria-expanded={isExpanded}
-            aria-label={`Plan 任务 ${task.role}（${statusChip}）`}
-            title={task.error || task.task}
+            aria-label={`Plan 任务 ${taskHeadline}（${statusChip}）`}
+            title={readableLabel(task.error) || taskHeadline}
             onClick={() => toggleTask(taskKey)}
             onFocus={() => revealNode(node)}
             className="research-fleet-card-body focus-ring"
           >
             <span className="flex min-w-0 items-center justify-between gap-1.5">
-              <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{task.role}</span>
+              <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{taskHeadline}</span>
               <span
                 className={`shrink-0 text-[9.5px] ${
                   isIncompleteEnded
@@ -1038,7 +1075,7 @@ export function ResearchAgentCanvas({
             <span className="flex items-center justify-between gap-1.5 text-[9.5px] text-[var(--text-tertiary)]">
               <span className={`min-w-0 truncate ${isIncompleteEnded ? "text-[var(--accent-red)]" : ""}`}>{waitLabel}</span>
               <span className="shrink-0 font-mono">
-                {task.queueRank ? `#${task.queueRank}` : task.id}
+                {task.queueRank ? `#${task.queueRank}` : readableLabel(task.id)}
                 {rawTask.dependsOn && rawTask.dependsOn.length > 0 ? ` · 依赖${rawTask.dependsOn.length}` : ""}
               </span>
             </span>
@@ -1080,14 +1117,14 @@ export function ResearchAgentCanvas({
           {isExpanded && (
             <div className="absolute left-0 top-[calc(100%+4px)] z-popover w-56 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-2 text-[10.5px] text-[var(--text-secondary)] shadow-md">
               <p className="font-medium text-[var(--text-primary)]">
-                {task.role} · {task.id}
+                {task.role}{readableLabel(task.id) ? ` · ${readableLabel(task.id)}` : ""}
               </p>
               {isIncompleteEnded && (
                 <p className="mt-1 font-medium text-[var(--accent-red)]">
                   状态：{taskMeta.label}{task.error ? `（${task.error}）` : ""}
                 </p>
               )}
-              <p className="mt-1 whitespace-pre-wrap break-words">{task.task}</p>
+              <p className="mt-1 whitespace-pre-wrap break-words">{readableLabel(task.task) || taskHeadline}</p>
             </div>
           )}
         </div>
@@ -1633,9 +1670,14 @@ export function ResearchAgentCanvas({
       {commOpen && (
         <ResearchCommunicationFeed
           items={communications}
-          mainSessionId={mainSessionId}
+          mainSessionId={labelLookups.mainSessionId}
           sessionTitles={mergedSessionTitles}
-          taskLabels={taskLabels}
+          taskLabels={labelLookups.taskLabels}
+          sessionRoles={labelLookups.sessionRoles}
+          sessionTaskLabels={labelLookups.sessionTaskLabels}
+          sessionTaskIds={labelLookups.sessionTaskIds}
+          planTaskLabels={labelLookups.planTaskLabels}
+          planTaskRoles={labelLookups.planTaskRoles}
           onClose={() => {
             setCommOpenOverride(false);
             setHighlightedCommSessions(new Set());

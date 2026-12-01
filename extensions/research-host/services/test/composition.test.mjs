@@ -97,6 +97,10 @@ test('standalone composition retains queue, reservations and receipts across res
   assert.equal(f.launches(), 1);
   assert.equal(first.planHistory.counts.total, 2);
   const child = f.rows.find(row => row.id === 'worker-1');
+  const snapshot = await f.services().collaboration.snapshot(f.access);
+  const member = snapshot.tenures[0].snapshots[child.id];
+  assert.equal(member.taskId, 'one');
+  assert.equal(member.task, tasks[0].task);
   const launchReceipt = first.plans[0].tasks.find(row => row.id === 'one');
   assert.equal(launchReceipt.sessionId, child.id);
   assert.equal(child.researchSession.dispatchId, first.plans[0].id);

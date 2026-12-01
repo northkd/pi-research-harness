@@ -26,6 +26,7 @@ import { Icon } from "@mdi/react";
 import { useApiBase } from "../../lib/api/api-context.js";
 import { MarkdownContent } from "../preview/MarkdownContent.js";
 import { executionRoleName, getSubagentRoleDisplayTitle } from "./ResearchExecutionPanels.js";
+import { cleanTaskHeadline, isOpaqueSessionId, readableLabel } from "./research-agent-labels.js";
 import type { ConfiguredRole, ResearchRun, ResearchStep, ResearchExecution } from "./research-projection.js";
 
 export interface ResearchAgentInstance { run: ResearchRun; step: ResearchStep }
@@ -110,7 +111,7 @@ interface UserCorrection {
   timestamp: string;
   status: "sending" | "delivered" | "failed";
   error?: string;
-  targetSessionId: string;
+  targetLabel: string;
   promptId?: string;
   contended?: boolean;
 }
@@ -207,6 +208,7 @@ export function ResearchAgentDetail({
     execution?.kind === "native-subagent" || role.name.startsWith("research-")
       ? getSubagentRoleDisplayTitle(role.name)
       : roleLabel(role.name);
+  const sessionLabel = readableLabel(execution?.sessionId) || (isCaptain ? "主 Agent" : cleanTaskHeadline({ task: execution?.prompt }) || readableLabel(displayTitle) || "协作 Agent");
 
   // Parent Multi-Agent & Dispatched Child Subagent lineage
   const parentMultiAgent =
@@ -243,7 +245,7 @@ export function ResearchAgentDetail({
       text: textToSend,
       timestamp: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
       status: "sending",
-      targetSessionId,
+      targetLabel: sessionLabel,
     };
 
     setCorrections((prev) => [...prev, newCorr]);
@@ -467,9 +469,6 @@ export function ResearchAgentDetail({
                         <span className="truncate">🤖 {executionRoleName(parentMultiAgent)}</span>
                         <Icon path={mdiOpenInNew} size={0.5} className="shrink-0" />
                       </div>
-                      <div className="mt-1 text-[10.5px] font-mono text-[var(--text-tertiary)] truncate">
-                        Session ID: {parentMultiAgent.sessionId?.slice(0, 12) ?? parentMultiAgent.id}
-                      </div>
                     </button>
                   </div>
                 )}
@@ -522,17 +521,17 @@ export function ResearchAgentDetail({
               </div>
 
               <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="win11-card-subtle p-2.5">
+                {!isOpaqueSessionId(execution?.id) && <div className="win11-card-subtle p-2.5">
                   <div className="text-[10.5px] text-[var(--text-tertiary)] font-medium">执行识别码 (ID)</div>
-                  <div className="mt-1 font-mono text-[11px] font-medium text-[var(--text-primary)] truncate" title={execution?.id}>
-                    {execution?.id || "未分配 ID"}
+                  <div className="mt-1 font-mono text-[11px] font-medium text-[var(--text-primary)] truncate" title={readableLabel(execution?.id)}>
+                    {readableLabel(execution?.id) || "未分配 ID"}
                   </div>
-                </div>
+                </div>}
 
                 <div className="win11-card-subtle p-2.5">
                   <div className="text-[10.5px] text-[var(--text-tertiary)] font-medium">会话通道 (Session)</div>
-                  <div className="mt-1 font-mono text-[11px] font-medium text-[var(--text-primary)] truncate" title={execution?.sessionId}>
-                    {execution?.sessionId ? execution.sessionId : "未记录可投递的会话"}
+                  <div className="mt-1 text-[11px] font-medium text-[var(--text-primary)] truncate" title={execution?.sessionId ? sessionLabel : undefined}>
+                    {execution?.sessionId ? sessionLabel : "未记录可投递的会话"}
                   </div>
                 </div>
 
@@ -806,7 +805,7 @@ export function ResearchAgentDetail({
                     </span>
                     <span>•</span>
                     <time className="text-[11px] text-[var(--text-tertiary)]">{corr.timestamp}</time>
-                    <span title={corr.targetSessionId}>目标会话：{corr.targetSessionId.slice(0, 16)}</span>
+                    <span className="max-w-48 truncate" title={corr.targetLabel}>目标会话：{corr.targetLabel}</span>
                     {corr.status === "delivered" && (
                       <span className="flex items-center gap-1 text-emerald-400 font-medium text-[11px]">
                         <Icon path={mdiCheckCircleOutline} size={0.5} />
@@ -863,7 +862,7 @@ export function ResearchAgentDetail({
                   提议替代思路
                 </button>
               </div>
-              <p className="text-[11px] text-[var(--text-secondary)]" data-testid="research-correction-target">{execution?.sessionId ? `发送到会话 ${execution.sessionId}。这是文字指令，不会直接停止运行中的任务。` : "此记录没有可投递的 sessionId。可以编辑或复制草稿，请到实际会话发送；此处不能投递。"}</p>
+              <p className="text-[11px] text-[var(--text-secondary)]" data-testid="research-correction-target">{execution?.sessionId ? `发送到会话 ${sessionLabel}。这是文字指令，不会直接停止运行中的任务。` : "此记录没有可投递的 sessionId。可以编辑或复制草稿，请到实际会话发送；此处不能投递。"}</p>
 
               {/* Interactive Textarea & Send Button */}
               <div className="win11-card flex items-end gap-3 p-3 focus-within:border-[var(--accent-primary)] transition-all">

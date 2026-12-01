@@ -69,6 +69,19 @@ function fixture(t, implementation) {
 }
 const note = (to, requestId = 'memo') => ({ action: 'send', to, requestId, kind: 'decision', summary: 'Use the verified shared method.' });
 
+test('host collaboration feed preserves recipient roles and resolves legacy peer mail', async t => {
+  const f = fixture(t, implementations[0][1]);
+  await f.call('a', note('task-b'));
+  const [saved] = f.store.readAll();
+  assert.equal(saved.targetRole, 'research-critic');
+  f.tasks[1].role = 'inputs';
+  assert.equal(f.service().listForScope(scope)[0].targetRole, 'research-critic');
+  delete saved.targetRole;
+  f.store.write(saved);
+  f.restart();
+  assert.equal(f.service().listForScope(scope)[0].targetRole, 'inputs');
+});
+
 for (const [name, implementation] of implementations) {
   test(`${name}: peers address live task or session, wake distinctly and reply to exact requests`, async t => {
     const f = fixture(t, implementation);

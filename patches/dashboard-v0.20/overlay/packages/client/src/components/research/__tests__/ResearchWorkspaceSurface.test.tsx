@@ -31,6 +31,54 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("research workspace surfaces", () => {
+  it("uses task metadata for unnamed tenure members, queue parents and Plan todo titles", async () => {
+    const main = '01a226dc-1111-704e-8621-a44a351fc53d';
+    const worker = '01a226dd-3fcd-7583-804a-ba3e3a416eeb';
+    const snapshotOnly = '01a226db-18fd-704e-8621-a44a351fc53d';
+    const slugOnly = '01a226da-18fd-704e-8621-a44a351fc53d';
+    const pooledOnly = '01a226d9-18fd-704e-8621-a44a351fc53d';
+    const state = emptyCollaboration();
+    state.currentTenureId = 'tenure-2'; state.currentMainSessionId = main;
+    state.tenures = [{ id: 'tenure-2', ordinal: 2, mainSessionId: main, status: 'current', startedAt: '2026-11-24T06:00:00.000Z',
+      sessionIds: [main, worker, snapshotOnly, slugOnly, pooledOnly], snapshots: {
+        [main]: { title: main },
+        [worker]: { title: worker, role: 'geometry', parentSessionId: main },
+        [snapshotOnly]: { role: 'inputs', task: '会话名建议：Ba 静态输入检查。只写 electronic 目录。', taskId: 'ba-static', parentSessionId: main },
+        [slugOnly]: { taskId: 'worker-1', parentSessionId: main },
+        [pooledOnly]: { title: pooledOnly, parentSessionId: main },
+      } }];
+    state.tenures.unshift({ id: 'tenure-1', ordinal: 1, mainSessionId: pooledOnly, status: 'historical', startedAt: '2026-11-23T06:00:00.000Z',
+      sessionIds: [pooledOnly], snapshots: { [pooledOnly]: { title: '早期核验会话' } } });
+    state.plans = [{ id: 'plan-ba', tenureId: 'tenure-2', parentSessionId: main, tasks: [
+      { id: 'ba-neb', role: 'geometry', task: '任务名：Ba 分支 NEB 端点验证。只写 neb 目录。', status: 'blocked', sessionId: worker },
+      { id: 'next', role: 'review', task: '验收输入文件', status: 'queued' },
+    ] }];
+    state.nativeQueue = [
+      { id: 'native', parentSessionId: snapshotOnly, role: 'review', task: '核验输入', status: 'queued' },
+      { id: 'slug-native', parentSessionId: slugOnly, role: 'review', task: '核验任务', status: 'queued' },
+    ];
+    vi.stubGlobal('fetch', vi.fn(async url => response(String(url).includes('/collaboration') ? state : { data: [] })));
+    const view = render(<ResearchPipelinePage cwd="/test/project" surface="agents" />);
+
+    await screen.findByRole('button', { name: '展开 Ba 分支 NEB 端点验证 下属节点' });
+    expect(screen.getByRole('button', { name: '展开 Ba 静态输入检查 下属节点' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '展开 worker-1 下属节点' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '展开 早期核验会话 下属节点' })).toBeTruthy();
+    expect(view.container.textContent).toContain('批次 #2 · 主 Agent');
+    expect(view.container.textContent).not.toContain('01a226');
+    fireEvent.click(screen.getByTestId('research-open-queue-modal'));
+    const modal = screen.getByTestId('research-dispatch-queue-modal');
+    expect(modal.textContent).toContain('Ba 分支 NEB 端点验证');
+    expect(modal.textContent).toContain('父会话：Ba 静态输入检查');
+    expect(modal.textContent).toContain('父会话：worker-1');
+    expect(modal.textContent).not.toContain('01a226');
+    fireEvent.click(within(modal).getByRole('button', { name: '关闭调度队列弹窗' }));
+    fireEvent.click(within(screen.getByTestId('research-main-plan-progress')).getByTestId('plan-progress-open-todo'));
+    const todo = screen.getByTestId('research-plan-todo-panel');
+    expect(todo.textContent).toContain('Ba 分支 NEB 端点验证');
+    expect(todo.textContent).not.toContain('01a226');
+  });
+
   it("defaults to workflow with five tabs, keeps complete aggregation, and offers the agents destination", () => {
     const openAgents = vi.fn();
     render(<ResearchPipelinePage cwd="/test/project" surface="workbench" onOpenAgents={openAgents} />);

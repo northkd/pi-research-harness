@@ -10,6 +10,7 @@ import {
   type TopologySessionCluster,
 } from "../research-plan-topology.js";
 import type { CollaborationPlan } from "../use-research-collaboration.js";
+import { isOpaqueSessionId } from "../research-agent-labels.js";
 
 function cluster(id: string, isCaptain = false, parentId?: string): TopologySessionCluster {
   const sessionId = `s-${id}`;
@@ -44,6 +45,19 @@ function cluster(id: string, isCaptain = false, parentId?: string): TopologySess
 }
 
 describe("research-plan-topology", () => {
+  it("recognizes machine identifiers and derives plan titles from the first task sentence", () => {
+    const uuid = "01A226DD-3FCD-7583-804A-BA3E3A416EEB";
+    for (const id of [uuid, `session-${uuid}`, "a".repeat(24), "#01A226", "dispatch-04fade", "message-12ab"]) {
+      expect(isOpaqueSessionId(id)).toBe(true);
+    }
+    for (const title of ["Na₄Sn₃F₁₀", "worker-1", "ba-neb", "geometry"]) {
+      expect(isOpaqueSessionId(title)).toBe(false);
+    }
+    expect(humanPlanTitle({ id: "dispatch-04fade", tasks: [
+      { id: "ba-neb", sessionId: uuid, role: "geometry", status: "running", task: "任务名：目标：Ba NEB (mp-1234)\n只写 neb/" },
+    ] }, { [uuid]: uuid })).toBe("Ba NEB");
+    expect(humanPlanTitle({ id: "dispatch-04fade", tasks: [] })).toBe("执行计划");
+  });
   it("normalizes 3-state statuses and summarizes 1:N plans and tasks", () => {
     expect(normalizeWorkState("running")).toBe("in_progress");
     expect(normalizeWorkState("queued")).toBe("queued");

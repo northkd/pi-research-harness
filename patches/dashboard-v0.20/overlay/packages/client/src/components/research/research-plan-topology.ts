@@ -2,6 +2,7 @@ import type { ResearchWorkbenchRelation } from "@blackbelt-technology/pi-dashboa
 import type { ConfiguredRole, ResearchExecution, ResearchExecutionOriginKind } from "./research-projection.js";
 import type { CollaborationPlan, CollaborationPlanTask } from "./use-research-collaboration.js";
 import { resolveSessionParents, type CanvasNode, type CanvasSize } from "./research-agent-canvas-layout.js";
+import { cleanTaskHeadline, readableLabel } from "./research-agent-labels.js";
 
 export type WorkTriState = "in_progress" | "queued" | "ended";
 
@@ -64,6 +65,7 @@ export interface TopologyRoleGroup {
 export interface TopologySessionCluster {
   sessionExec: ResearchExecution;
   title: string;
+  sessionTitle?: string | null;
   roleObj: ConfiguredRole;
   isCaptain: boolean;
   childSubs: ResearchExecution[];
@@ -205,19 +207,8 @@ export function triStateLabel(state: WorkTriState): string {
 }
 
 export function shortPlanLabel(plan: Pick<CollaborationPlan, "id" | "clientPlanId">): string {
-  const raw = (plan.clientPlanId || plan.id || "").trim();
-  if (!raw) return "执行计划";
-  const stripped = raw.startsWith("dispatch-") ? raw.slice(9, 17) : raw;
-  return stripped.length > 22 ? `${stripped.slice(0, 19)}…` : stripped;
-}
-
-function cleanTaskHeadline(task: CollaborationPlanTask, sessionTitles?: Readonly<Record<string, string>>): string {
-  const linked = task.sessionId ? sessionTitles?.[task.sessionId]?.trim() : "";
-  if (linked) return linked;
-  let text = (task.task || "").replace(/\s+/g, " ").trim();
-  text = text.replace(/^(?:任务名|会话名建议|目标|科研补缺|科研首次全程分析)\s*[：:]\s*/, "");
-  const first = text.split(/(?:[。！？\n]|(?:\.\s+))/)[0]?.trim() || text;
-  return first.replace(/[（(]mp-\d+[）)]/gi, "").trim();
+  const label = readableLabel(plan.clientPlanId) || readableLabel(plan.id) || "执行计划";
+  return clipText(label, 22);
 }
 
 function clipText(value: string, maxLength: number): string {
@@ -417,8 +408,9 @@ export function buildTopologyGraph(params: {
 
   const sessionTitles: Record<string, string> = {};
   for (const cluster of clusters) {
-    if (cluster.sessionExec.sessionId && cluster.title) {
-      sessionTitles[cluster.sessionExec.sessionId] = cluster.title;
+    const title = readableLabel(cluster.sessionTitle === undefined ? cluster.title : cluster.sessionTitle);
+    if (cluster.sessionExec.sessionId && title) {
+      sessionTitles[cluster.sessionExec.sessionId] = title;
     }
   }
   const normalizedPlans = plans.map(plan => ({ rawPlan: plan, summary: summarizePlan(plan, mainSessionId ?? "", sessionTitles) }));

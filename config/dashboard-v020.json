@@ -680,11 +680,11 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchAgentCanvas.tsx": {
-      "sha256": "c95965cffd2b304acabacf326b5fc77756b4f5d190437524f230e6aadd62f75c",
+      "sha256": "c8066f310d7d50da12694ed6c7d03fcf79c33a1ecdf6af1409b0d2130fe65eee",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchAgentDetail.tsx": {
-      "sha256": "6c0598a06e17862111b6ed8cb05a2c8b9e68e4e2ec261b5faf8a0568e401ed9c",
+      "sha256": "87015b1dbaa80207c1f970da72c27e577c0d1fe3a0d99c51b9c90100e020b521",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchBudgetControls.tsx": {
@@ -700,15 +700,15 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchCollaborationPanel.tsx": {
-      "sha256": "ad9b84cf78742bcf7d9189e773c0130793d3e2bab63b3b60809df27d9a3180c2",
+      "sha256": "3993428c32c438996807bfb266214524db9521df321bdaafb7117fbfb81e2d95",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchCommunicationFeed.tsx": {
-      "sha256": "d0edb3eee99c3635d66a850f31479866e536e6da2564789fd35c5a492bbcc0a8",
+      "sha256": "af45be24692d28a660f54937c4a109dc990899384eb34ed6d45653b276e4628a",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchExecutionPanels.tsx": {
-      "sha256": "d936182e6fd08a1891305934c4df7f19b49af53560dd3f2cbadaadad9bf82a31",
+      "sha256": "4b4e7a1323cea5068daec1a45e7cd904d004679d7e2e6ec7bf0268ce74ed73a8",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchMainAgentControls.tsx": {
@@ -732,7 +732,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchPlanTodoPanel.tsx": {
-      "sha256": "3ddfcae314a2182000b96e641e956720e0db1a3efb154a9dcfe1b31929219627",
+      "sha256": "a676361b70124dbfe4d0d252f014b32a321fb439308ef0ad87919597b2e5b201",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchSourceViewer.tsx": {
@@ -780,11 +780,11 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/ResearchAgentCanvas.test.tsx": {
-      "sha256": "cb8e527bf48eec35934c57ae6646327e385a6deebf144326d5f8c10ba206b225",
+      "sha256": "bb13bd223baaa8aec8836ec8de1d8df5b4e04f9d78ffe54e6ffa9c3b54f54d5c",
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/ResearchAgentDetail.test.tsx": {
-      "sha256": "a8e290bbc99ee249638c0f263f5a36e75479fa8b298a14a55e0bd00006b919e4",
+      "sha256": "bea946c513d60a62423dbc9b61bc1443ab904a4e97f27c6ddfa72fe7d24b36ca",
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/ResearchBudgetControls.observation.test.tsx": {
@@ -796,7 +796,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/ResearchCommunicationFeed.test.tsx": {
-      "sha256": "c429c03bf8533d4e5153cd36ea70b0b9f91f1c4c13f04b6114f9e5eea2a623fb",
+      "sha256": "800ce6d2ddbfef82eea4eeaa4e26dbbfd79a512bea4ae1f8a6b69fce6c4a6de9",
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/ResearchOverview.usage.test.tsx": {
@@ -816,7 +816,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/ResearchWorkspaceSurface.test.tsx": {
-      "sha256": "c5c470e1bdf2bd957f89e312287d73fbb8b95fd19a0d675c006b906b7d0b11fa",
+      "sha256": "e76f142d2854d0a5b41188dcf104e5065530f6cd6f6f300fd009bd0ada936b8d",
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/res-workflow-entry.test.tsx": {
@@ -824,7 +824,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/research-plan-topology.test.ts": {
-      "sha256": "c079ec7c0a177868bf710bff1af167b31d3797211077d5d057c53080f8d47454",
+      "sha256": "de8d7ce08999da6fb5dc1e1f854d5d95113d9f236bef8348d073d1a82e3b6219",
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/research-projection.test.ts": {
@@ -847,12 +847,16 @@
       "sha256": "fdd9e62428ee859f370e48f77f6bf895f43210a83fac29d291ccf24134df7232",
       "baseBlob": null
     },
+    "packages/client/src/components/research/research-agent-labels.ts": {
+      "sha256": "f84bafb3300e02431302451291609ca7cf47029f5b74b3c574899d4b91ae1ab2",
+      "baseBlob": null
+    },
     "packages/client/src/components/research/research-plan-topology.ts": {
-      "sha256": "871e096a8bfa154a6268bb5621addcef65638759e169931ae80a29d6a5bea3e6",
+      "sha256": "9a1553143057318c019c5e5a79fb24a0fe2f483df7522c7d46a535edcd11e49b",
       "baseBlob": null
     },
     "packages/client/src/components/research/research-presentation.ts": {
-      "sha256": "3bcee1efe96659b7edd367d5713efb6a853e72d05571ab8beb1906eab6a1b13e",
+      "sha256": "5acab4f854d4ee1ba56029f762535d633ddc906ce33e8ac9c0a9e0707198bfbb",
       "baseBlob": null
     },
     "packages/client/src/components/research/research-projection.ts": {
@@ -864,7 +868,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/use-research-collaboration.ts": {
-      "sha256": "ccd64c85d58652857dc3cdc076f07d98e90ad40f18b26ac4bf221d6c84ef10e3",
+      "sha256": "cf2cee721fe86d63016755293a48b4446cc7cdc730d89003db7c6e559d6a5832",
       "baseBlob": null
     },
     "packages/client/src/components/research/use-research-loop-live.ts": {
@@ -1210,6 +1214,10 @@
     "packages/client/src/lib/chat/split-markdown-blocks.ts": {
       "sha256": "45afaf94cdaf481b6b858aa9bee2b21b2c93561d8bfe6d5b2b48b1318e262888",
       "baseBlob": null
+    },
+    "packages/client/src/lib/chat/tool-summary.ts": {
+      "sha256": "c5598b0b4ce675ef9cd2da96add896a7f886a547572204d69c633d733c4bc147",
+      "baseBlob": "905bf90531950bbaff2e6d45dc040dff663965e4"
     },
     "packages/client/src/lib/chat/use-paced-text.ts": {
       "sha256": "f824da4d07c3d1fb31303d06ab490abc99d6d50912e8386c5ca768e8652efd2a",

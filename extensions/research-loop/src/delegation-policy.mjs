@@ -11,6 +11,10 @@ import { readFileSync } from 'node:fs';
 
 // Load the release policy once so prompt turns share its exact priority chains.
 const MODEL_POLICY = JSON.parse(readFileSync(new URL('../model-policy.json', import.meta.url), 'utf8'));
+export function tierModelCandidates(tier) {
+  const policy = MODEL_POLICY.tiers[tier];
+  return [...new Set([...policy.models, ...(policy.fallbackChain ?? [])])];
+}
 const MODEL_ORDERS = Object.fromEntries(['worker', 'commander', 'intelligence'].map(tier => [
   tier,
   [...MODEL_POLICY.tiers[tier].models, ...(MODEL_POLICY.tiers[tier].fallbackChain ?? [])].join(' -> '),
@@ -39,7 +43,7 @@ export function detectDelegationTools(selectedTools) {
     };
   }
   const has = name => names.includes(name);
-  const piSubagents = has('subagent');
+  const piSubagents = has('subagent') || has('subagent_fanout');
   const tintinAgent = has('Agent');
   const tintinWorkflow = has('SubagentWorkflow');
   const researchSession = has('research_session');
@@ -201,12 +205,24 @@ export function delegationPolicyDisabled(env = process.env) {
 
 function familySummary(caps) {
   const labels = [];
-  if (caps.piSubagents) labels.push('pi-subagents `subagent`');
+  for (const tool of ['subagent_fanout', 'subagent']) {
+    if (caps.selectedTools.includes(tool)) labels.push(`pi-subagents \`${tool}\``);
+  }
   if (caps.tintinAgent) labels.push('@tintinweb `Agent`');
   if (caps.tintinWorkflow) labels.push('@tintinweb `SubagentWorkflow`');
   if (caps.researchSession) labels.push('`research_session`');
   if (caps.researchDispatch) labels.push('`research_dispatch`');
   return labels.join(', ');
+}
+
+function batchGuidance(caps) {
+  const lines = [];
+  if (caps.selectedTools.includes('subagent_fanout')) {
+    lines.push('- Batch-First: for two or more independent files, directories, logs, scripts or review angles, default to one subagent_fanout({ role: "scout", tasks: ["Inspect A", "Inspect B"] }) call with the appropriate shared role. It selects the tier model and adapts concurrency to memory and caller type.');
+  }
+  if (caps.selectedTools.includes('subagent')) lines.push('- Native subagent({ workflow: "parallel", args: { tasks: [{ agent: "scout", task: "Inspect A" }, { agent: "reviewer", task: "Review B" }] }, async: true }) supports mixed roles.');
+  lines.push('- Substantive code edits automatically trigger a background read-only reviewer at settlement. An explicit review dispatched after the last edit covers those changes.');
+  return lines;
 }
 
 function routingGuidance(caps) {
@@ -220,7 +236,7 @@ function routingGuidance(caps) {
   ];
   if (caps.piSubagents) lines.push(
     '- Judge scope proactively: unknown multi-directory or log searches go to parallel scout tasks, post-edit diff/compliance checks to reviewer, isolated build/fix work to worker, external lookup to researcher, difficult evidence verification to evidence-auditor, plan consistency to oracle and bounded general work to delegate. Never hold back subagent calls due to file count or read-count thresholds.',
-    '- The parent must pass an explicit top-level model dynamically for every utility role, selected by work form and remaining tier quota. Keep utility roles free of fixed model pins.',
+    '- For native subagent calls, pass an explicit top-level model dynamically for each utility role.',
     `- Worker order: ${MODEL_ORDERS.worker}. Exhaust the Flash pool before Terra, then use the policy fallback chain.`,
     `- Commander order: ${MODEL_ORDERS.commander}. When quota is exhausted, switch directly to the next model in this order.`,
     `- Intelligence order: ${MODEL_ORDERS.intelligence}. Escalate to the next reasoning level when unsolved or higher reasoning is required. Routine scout/researcher/worker/delegate work uses worker quota, review/oracle work uses commander quota, and difficult evidence/root-cause work uses intelligence quota.`,
@@ -265,7 +281,8 @@ export function buildDelegationGuidance({ selectedTools, restrictions, env } = {
   if (restriction.readOnly) {
     lines.push('READ-ONLY MODE: delegate only read-only analysis. Tell each child: do not edit or write files, do not mutate state, do not install packages, and do not run state-changing commands. Return findings and evidence paths only.');
   }
-  if (caps.piSubagents) {
+  if (caps.piSubagents) lines.push(...batchGuidance(caps));
+  if (caps.selectedTools.includes('subagent')) {
     lines.push(`  subagent({ agent: "scout", task: "Answer <bounded question>. Return a short conclusion and evidence paths only.", model: ${JSON.stringify(MODEL_POLICY.tiers.worker.models[0])}, async: true, options: { context: "fresh" } })`);
   }
   if (caps.tintinAgent) {
@@ -276,10 +293,10 @@ export function buildDelegationGuidance({ selectedTools, restrictions, env } = {
   }
   lines.push(
     'Guidelines:',
-    '- For pi-subagents, put `agent`, `task` and `model` at the top level and other controls under `options`; do not use the old `subagent(agentName, prompt)` form. Check the actual agent/workflow list before naming one.',
+    ...(caps.selectedTools.includes('subagent') ? ['- For pi-subagents, put `agent`, `task` and `model` at the top level and other controls under `options`; do not use the old `subagent(agentName, prompt)` form. Check the actual agent/workflow list before naming one.'] : []),
     '- Give each child a bounded question, expected output, and evidence paths. Never ask a child to run model training/serving or other unauthorized model work.',
     '- Keep the lead context small: request a short conclusion plus file paths, then verify key claims yourself; do not import full child transcripts or dumps.',
-    '- Subagents (`subagent`, `Agent`, `SubagentWorkflow`) are unrestricted across all harness modes. Collaborators may also recursively delegate separable scientific work inside the same owner, workspace, charter and permission scope.',
+    '- Subagents (`subagent_fanout`, `subagent`, `Agent`, `SubagentWorkflow`) are unrestricted across all harness modes. Collaborators may also recursively delegate separable scientific work inside the same owner, workspace, charter and permission scope.',
     `- Use read/grep/find/ls for planning and verification. Managed collaborators must declare a plan or an indivisible-task reason before bulk work; coordinators wait for child receipts before completion.${restriction.readOnly ? ' In read-only mode, use only read-only commands and do not modify files.' : ''}`,
   );
   if (caps.researchSession) {
@@ -294,11 +311,100 @@ export function buildDelegationGuidance({ selectedTools, restrictions, env } = {
   return lines.join('\n');
 }
 
+export const SUBAGENT_ROUTING_ADDENDUM_START = '<!-- pi-subagent-routing:start -->';
+export const SUBAGENT_ROUTING_ADDENDUM_END = '<!-- pi-subagent-routing:end -->';
+
+export function courierRoutingCall(hasFanout) {
+  if (hasFanout) return 'subagent_fanout({ role: "hpc-mail-courier", tasks: ["<transport-only mail.py operation>"] })';
+  return 'subagent({ agent: "hpc-mail-courier", task: "<transport-only mail.py operation>", model: '
+    + JSON.stringify(tierModelCandidates('worker')[0]) + ', async: true, options: { context: "fresh" } })';
+}
+
+function stripSubagentAddendum(text) {
+  if (typeof text !== 'string' || !text) return '';
+  const start = text.indexOf(SUBAGENT_ROUTING_ADDENDUM_START);
+  if (start < 0) return text;
+  const end = text.indexOf(SUBAGENT_ROUTING_ADDENDUM_END, start);
+  if (end < 0) return text;
+  const before = text.slice(0, start).trimEnd();
+  const after = text.slice(end + SUBAGENT_ROUTING_ADDENDUM_END.length).trimStart();
+  return [before, after].filter(Boolean).join('\n\n');
+}
+
+/**
+ * Compact front-loaded routing block injected into `<addendum>` (ahead of
+ * project_context and the large skills catalog) whenever `subagent` is active.
+ */
+export function buildSubagentRoutingAddendum({ selectedTools, restrictions } = {}) {
+  const caps = detectDelegationTools(selectedTools);
+  if (!caps.known || !caps.piSubagents) return '';
+  const restriction = normalizeRestrictions(restrictions);
+  const workerModel = MODEL_POLICY.tiers.worker.models[0];
+  const commanderModel = MODEL_POLICY.tiers.commander.models[0];
+  const intelligenceModel = MODEL_POLICY.tiers.intelligence.models[0];
+  const research = caps.researchSession || caps.researchDispatch;
+  const lines = [
+    SUBAGENT_ROUTING_ADDENDUM_START,
+    '【Priority Subagent Dispatch Triggers (active in this session)】',
+    ...batchGuidance(caps),
+  ];
+  const courierCall = courierRoutingCall(caps.selectedTools.includes('subagent_fanout'));
+  lines.push(`- Harness-enforced hpc-mail mailbox transport runs through \`${courierCall}\`. The courier handles send/receive only with zero analysis. Keep interpretation and reply drafting in the parent.`);
+  if (caps.selectedTools.includes('subagent')) lines.push(
+    research
+      ? '- `research_dispatch` (formal scientific DAG) and `subagent` (fast utility specialists) are complementary, never mutually exclusive. Having an active Multi-Agent plan or `atomic` branch does NOT replace calling utility `subagent` roles.'
+      : '- Proactively offload recon, isolated engineering, and independent verification to utility `subagent` roles instead of doing everything serially in the lead context.',
+    `- Multi-file / cross-directory / log / table recon -> \`subagent({ agent: "scout", task: "...", model: ${JSON.stringify(workerModel)}, async: true, options: { context: "fresh" } })\`.`,
+    restriction.readOnly
+      ? `- Independent read-only audit / diff review -> \`subagent({ agent: "reviewer", task: "Read-only review...", model: ${JSON.stringify(commanderModel)}, async: true, options: { context: "fresh" } })\` or \`evidence-auditor\` (${intelligenceModel}). Do NOT ask children to modify files.`
+      : `- Isolated script build, regression run, or targeted fix -> \`subagent({ agent: "worker", task: "...", model: ${JSON.stringify(workerModel)}, async: true, options: { context: "fresh" } })\`.`,
+    ...(restriction.readOnly ? [] : [
+      `- After editing core code or before acceptance -> dispatch \`subagent({ agent: "reviewer", task: "...", model: ${JSON.stringify(commanderModel)}, async: true, options: { context: "fresh" } })\` for independent diff/contract review, or \`evidence-auditor\` (${intelligenceModel}) for claim-to-evidence audit.`,
+    ]),
+    '- Pass an explicit top-level `model` on native subagent calls. Never hold back `subagent` calls due to file count or read-count thresholds.',
+  );
+  lines.push(SUBAGENT_ROUTING_ADDENDUM_END);
+  return lines.join('\n');
+}
+
 /**
  * Delegation policy registration hook.
  * The 6-bulk-read threshold counter and mid-turn nudge have been removed:
  * subagent invocation is never gated or delayed by read-count thresholds.
+ * Instead, when `subagent` is active in `selectedTools`, front-load a concise
+ * routing trigger block into `<addendum>` before project_context and skills.
  */
-export function registerDelegationPolicy(_pi, _options = {}) {
-  return () => {};
+export function registerDelegationPolicy(pi, _options = {}) {
+  if (!pi || typeof pi.on !== 'function') return () => {};
+  const restrictionsBySession = new Map();
+  const keyFor = ctx => {
+    const id = ctx?.sessionManager?.getSessionId?.();
+    return typeof id === 'string' && id ? id : '__default__';
+  };
+  const update = (ctx, event, input) => {
+    const key = keyFor(ctx);
+    const next = mergeDelegationEventRestrictions(restrictionsBySession.get(key), event, input);
+    if (!restrictionsBySession.has(key) && restrictionsBySession.size >= 64) {
+      restrictionsBySession.delete(restrictionsBySession.keys().next().value);
+    }
+    restrictionsBySession.set(key, next);
+    return next;
+  };
+  const unsubInput = pi.on('input', (event, ctx) => {
+    update(ctx, event, true);
+  });
+  const unsubStart = pi.on('before_agent_start', (event, ctx) => {
+    const restrictions = update(ctx, event, false);
+    const opts = event?.systemPromptOptions;
+    if (!opts || typeof opts !== 'object') return undefined;
+    const base = stripSubagentAddendum(opts.appendSystemPrompt ?? '');
+    const block = buildSubagentRoutingAddendum({ selectedTools: opts.selectedTools, restrictions });
+    opts.appendSystemPrompt = block ? (base ? `${base}\n\n${block}` : block) : base;
+    return undefined;
+  });
+  return () => {
+    if (typeof unsubInput === 'function') unsubInput();
+    if (typeof unsubStart === 'function') unsubStart();
+    restrictionsBySession.clear();
+  };
 }

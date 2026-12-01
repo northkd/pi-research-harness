@@ -43,6 +43,7 @@ import {
 } from "./agent-teams-artwork.js";
 
 import { getMultiAgentTitle, getAgentMission, projectRecordedSteps } from "./research-presentation.js";
+import { cleanTaskHeadline, readableLabel } from "./research-agent-labels.js";
 export { getMultiAgentTitle, getAgentMission } from "./research-presentation.js";
 
 export const executionRoleName = (row: ResearchExecution) =>
@@ -246,8 +247,8 @@ export const ResearchExecutionPanels = forwardRef(function ResearchExecutionPane
     const creator = creatorExecution ? sessionInfoFor(creatorExecution) : origin.creatorSessionId ? sessionInfoMap[origin.creatorSessionId] : undefined;
     const creatorScope = origin.provenance?.workflowCwd ?? info?.resWorkflow?.canonicalCwd ?? info?.cwd ?? cwd;
     const creatorInScope = creator && (creatorScope ? sessionProvenanceMatchesCwd(creator, creatorScope, cwd) : !!creatorExecution);
-    const name = creatorInScope && creator.nameSource !== "firstMessage" ? creator.name?.trim().slice(0, 80) : undefined;
-    const fallbackName = creatorExecution ? (sessionIdFor(creatorExecution) === mainAgentId ? "主 Agent 会话" : "协作会话") : origin.creatorSessionId;
+    const name = creatorInScope && creator.nameSource !== "firstMessage" ? readableLabel(creator.name).slice(0, 80) : undefined;
+    const fallbackName = creatorExecution ? (sessionIdFor(creatorExecution) === mainAgentId ? "主 Agent 会话" : "协作会话") : readableLabel(origin.creatorSessionId) || "协作会话";
     return origin.creatorSessionId
       ? { ...origin, creatorLabel: name && name !== origin.creatorSessionId ? name : fallbackName! }
       : origin;
@@ -281,16 +282,21 @@ export const ResearchExecutionPanels = forwardRef(function ResearchExecutionPane
   const getSessionDisplayName = (sessionExec: ResearchExecution, isCaptain: boolean) => {
     const info = sessionInfoFor(sessionExec);
     const origin = originFor(sessionExec);
-    if (info?.name && info.nameSource !== "firstMessage") return info.name;
+    const name = readableLabel(info?.name);
+    if (name && info?.nameSource !== "firstMessage") return name;
+    if (isCaptain) return "主 Agent";
+    const task = cleanTaskHeadline({ task: origin.provenance?.task });
+    if (task) return task;
     // A lead-created collaborator is named by its assigned role and creator;
     // never by the raw first prompt.
     if (origin.kind === "lead-agent-created" && origin.role) return `${roleLabel(origin.role)} · 派生协作`;
-    if (info?.name) return info.name;
-    if (info?.firstMessage) {
-      const clean = info.firstMessage.replace(/[#*`>-]/g, "").replace(/\s+/g, " ").trim();
+    if (name) return name;
+    const firstMessage = readableLabel(info?.firstMessage);
+    if (firstMessage) {
+      const clean = firstMessage.replace(/[#*`>]/g, "").replace(/\s+/g, " ").trim();
       return clean.length > 28 ? clean.slice(0, 28) + "…" : clean;
     }
-    return isCaptain ? "主 Agent 会话" : "协作会话";
+    return "协作会话";
   };
 
   const getSessionWorkflowDuty = (sessionExec: ResearchExecution, isCaptain: boolean) => {
@@ -1440,9 +1446,6 @@ export const ResearchExecutionPanels = forwardRef(function ResearchExecutionPane
 
                                 {/* Telemetry & Model Row */}
                                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px] text-[var(--text-tertiary)]">
-                                  <span className="font-mono">
-                                    会话 ID: {sessionExec.sessionId?.slice(0, 8) ?? sessionExec.id.slice(0, 14)}
-                                  </span>
                                   <span className="font-mono inline-flex items-center gap-1">
                                     <Icon path={mdiClockOutline} size={0.45} />
                                     <span>开始: {formatTime(sessionExec.startedAt)} · 结束: {isLive ? "持续执行中" : formatTime(sessionExec.endedAt)}</span>

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "@mdi/react";
 import { mdiArrowDown, mdiClose, mdiCrosshairsGps, mdiForumOutline, mdiOpenInNew } from "@mdi/js";
 import type { CollaborationCommunicationItem } from "./use-research-collaboration.js";
+import { replaceSessionIds, resolveAgentLabel, type AgentLabelLookups } from "./research-agent-labels.js";
 
 export type CommFeedFilter = "all" | "requests" | "peer";
 
@@ -11,6 +12,8 @@ export interface DisplayCommItem {
   toId: string;
   fromLabel: string;
   toLabel: string;
+  fromFullLabel: string;
+  toFullLabel: string;
   isPeer: boolean;
   isBroadcast: boolean;
   kind: string;
@@ -41,11 +44,10 @@ export function cleanCommunicationSummary(raw: string, maxChars = 72): string {
     .replace(/^\[(?:research_communication|research_dispatch)[^\]]*\]\s*/i, "")
     // Shorten long sha256 digests to a clean marker or omit noise.
     .replace(/\bsha256:[a-f0-9]{12,64}\b/gi, "冻结哈希")
-    .replace(/\b[a-f0-9]{32,64}\b/gi, "")
     // Replace deep relative file paths with their readable basename.
     .replace(/(?:[A-Za-z0-9_.-]+\/){2,}([A-Za-z0-9_.-]+\.[A-Za-z0-9]+)/g, "$1")
     // Collapse whitespace and markdown noise.
-    .replace(/[`*_#]+/g, "")
+    .replace(/[`*]+/g, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!normalized) return "（无附加说明）";
@@ -61,22 +63,12 @@ function formatClock(iso?: string): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
-function shortReadableLabel(
-  id: string | null | undefined,
-  mainSessionId: string | null | undefined,
-  sessionTitles: Record<string, string>,
-  taskLabels: Record<string, string>,
-): string {
-  if (!id) return "未知节点";
-  if (mainSessionId && id === mainSessionId) return "主 Agent";
-  const titled = sessionTitles[id] || taskLabels[id];
-  if (titled) {
-    // Prefer the concise leading segment before separators like "｜" when very long.
-    const head = titled.split(/[｜|]/)[0]?.trim() || titled;
-    const chars = Array.from(head);
-    return chars.length > 14 ? `${chars.slice(0, 13).join("")}…` : head;
-  }
-  return id.length > 12 ? `#${id.slice(0, 6)}` : id;
+function shortReadableLabel(label: string, other = ""): string {
+  const [head, ...tail] = label.split(/[｜|：:]/);
+  const commonHead = label !== other && head?.trim() === other.split(/[｜|：:]/, 1)[0]?.trim();
+  const short = (commonHead && tail.join(" ").trim()) || head?.trim() || label;
+  const chars = Array.from(short);
+  return chars.length <= 16 ? short : `${chars.slice(0, 9).join("")}…${chars.slice(-6).join("")}`;
 }
 
 function classifyCommItem(item: CollaborationCommunicationItem): {
@@ -112,14 +104,8 @@ function classifyCommItem(item: CollaborationCommunicationItem): {
 /** Merge broadcast fanout duplicates and build concise display rows. */
 export function buildDisplayCommunications(
   items: ReadonlyArray<CollaborationCommunicationItem>,
-  options: {
-    mainSessionId?: string | null;
-    sessionTitles?: Record<string, string>;
-    taskLabels?: Record<string, string>;
-  } = {},
+  options: AgentLabelLookups = {},
 ): DisplayCommItem[] {
-  const sessionTitles = options.sessionTitles ?? {};
-  const taskLabels = options.taskLabels ?? {};
   const sorted = [...items].sort((a, b) => Date.parse(a.createdAt ?? "") - Date.parse(b.createdAt ?? ""));
 
   // Collapse identical broadcast fanout copies emitted within 3s by the same sender.
@@ -145,10 +131,22 @@ export function buildDisplayCommunications(
   return deduped.map(({ item, targetIds }) => {
     const isPeer = item.edgeKind === "peer";
     const isBroadcast = item.broadcast === true;
-    const fromLabel = shortReadableLabel(item.from, options.mainSessionId, sessionTitles, taskLabels);
-    const toLabel = isBroadcast
-      ? "全组"
-      : shortReadableLabel(item.to || item.targetTaskId, options.mainSessionId, sessionTitles, taskLabels);
+    const context = { planId: item.targetPlanId, peer: isPeer, communication: true };
+    const fromFullLabel = resolveAgentLabel(options, {
+      ...context, sessionId: item.from, taskId: item.sourceTaskId, role: item.sourceRole,
+    });
+    const recipient = resolveAgentLabel(options, {
+      ...context, sessionId: item.to, taskId: item.targetTaskId, role: item.targetRole,
+    });
+    const toFullLabel = isBroadcast ? "全组" : recipient;
+    const fromLabel = shortReadableLabel(fromFullLabel, toFullLabel);
+    const toLabel = shortReadableLabel(toFullLabel, fromFullLabel);
+    const fullSummary = replaceSessionIds((item.summary ?? "").trim(), id => {
+      const canonical = id.toLowerCase();
+      if (canonical === item.from.toLowerCase()) return fromLabel;
+      if (canonical === item.to?.toLowerCase()) return shortReadableLabel(recipient, fromFullLabel);
+      return shortReadableLabel(resolveAgentLabel(options, { ...context, sessionId: canonical }));
+    });
     const { tagLabel, tone, pendingRequest } = classifyCommItem(item);
     const highlightIds = [...new Set([item.from, ...targetIds].filter(Boolean))];
     return {
@@ -157,6 +155,8 @@ export function buildDisplayCommunications(
       toId: item.to,
       fromLabel,
       toLabel,
+      fromFullLabel,
+      toFullLabel,
       isPeer,
       isBroadcast,
       kind: item.kind,
@@ -166,8 +166,8 @@ export function buildDisplayCommunications(
       pendingRequest,
       tagLabel,
       tone,
-      brief: cleanCommunicationSummary(item.summary, 68),
-      fullSummary: (item.summary ?? "").trim(),
+      brief: cleanCommunicationSummary(fullSummary, 68),
+      fullSummary,
       evidenceNames: (item.evidence ?? []).map(basenameOf),
       timeLabel: formatClock(item.createdAt),
       createdAt: item.createdAt,
@@ -197,15 +197,17 @@ export function ResearchCommunicationFeed({
   mainSessionId,
   sessionTitles,
   taskLabels,
+  sessionRoles,
+  sessionTaskLabels,
+  sessionTaskIds,
+  planTaskLabels,
+  planTaskRoles,
   onClose,
   onHighlightSessions,
   onLocateSession,
   onOpenSession,
-}: {
+}: AgentLabelLookups & {
   items: ReadonlyArray<CollaborationCommunicationItem>;
-  mainSessionId?: string | null;
-  sessionTitles?: Record<string, string>;
-  taskLabels?: Record<string, string>;
   onClose: () => void;
   onHighlightSessions?: (sessionIds: string[]) => void;
   onLocateSession?: (sessionId: string) => void;
@@ -219,8 +221,10 @@ export function ResearchCommunicationFeed({
   const prevCountRef = useRef(0);
 
   const displayItems = useMemo(
-    () => buildDisplayCommunications(items, { mainSessionId, sessionTitles, taskLabels }),
-    [items, mainSessionId, sessionTitles, taskLabels],
+    () => buildDisplayCommunications(items, {
+      mainSessionId, sessionTitles, taskLabels, sessionRoles, sessionTaskLabels, sessionTaskIds, planTaskLabels, planTaskRoles,
+    }),
+    [items, mainSessionId, sessionTitles, taskLabels, sessionRoles, sessionTaskLabels, sessionTaskIds, planTaskLabels, planTaskRoles],
   );
 
   const pendingRequestCount = useMemo(
@@ -356,10 +360,10 @@ export function ResearchCommunicationFeed({
                   className="block w-full text-left"
                 >
                   <div className="flex items-center justify-between gap-1.5 text-[10.5px]">
-                    <span className="min-w-0 flex-1 truncate font-medium text-[var(--text-primary)]" title={`${item.fromLabel} ${arrow} ${item.toLabel}`}>
-                      {item.fromLabel}
-                      <span aria-hidden="true" className="mx-1 text-[var(--text-tertiary)]">{arrow}</span>
-                      {item.toLabel}
+                    <span className="flex min-w-0 flex-1 items-center font-medium text-[var(--text-primary)]" title={`${item.fromFullLabel} ${arrow} ${item.toFullLabel}`}>
+                      <span className="truncate">{item.fromLabel}</span>
+                      <span aria-hidden="true" className="mx-1 shrink-0 text-[var(--text-tertiary)]">{arrow}</span>
+                      <span className="truncate">{item.toLabel}</span>
                     </span>
                     <span className={`shrink-0 rounded px-1.5 py-0 text-[9.5px] font-medium leading-[16px] ${tagColor[item.tone]}`}>
                       {item.tagLabel}
@@ -377,6 +381,9 @@ export function ResearchCommunicationFeed({
 
                 {expanded && (
                   <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--border-subtle)] pt-1.5 text-[10px]">
+                    {item.isPeer && !item.isBroadcast && (item.fromFullLabel !== item.fromLabel || item.toFullLabel !== item.toLabel) && (
+                      <p className="m-0 w-full break-words text-[var(--text-secondary)]">{item.fromFullLabel} ⇄ {item.toFullLabel}</p>
+                    )}
                     {item.evidenceNames.length > 0 ? (
                       <span className="min-w-0 flex-1 truncate text-[var(--text-tertiary)]" title={item.evidenceNames.join(", ")}>
                         证据：{item.evidenceNames.slice(0, 3).join(" · ")}

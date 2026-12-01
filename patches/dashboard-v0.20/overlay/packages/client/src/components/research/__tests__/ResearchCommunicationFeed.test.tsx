@@ -7,6 +7,7 @@ import {
 } from "../ResearchCommunicationFeed.js";
 import { ResearchAgentCanvas, type CanvasSessionCluster } from "../ResearchAgentCanvas.js";
 import type { CollaborationCommunicationItem } from "../use-research-collaboration.js";
+import { getSummary } from "../../../lib/chat/tool-summary.js";
 
 const sampleItems: CollaborationCommunicationItem[] = [
   {
@@ -63,6 +64,64 @@ const sampleItems: CollaborationCommunicationItem[] = [
 ];
 
 describe("ResearchCommunicationFeed", () => {
+  const sender = "01a226dd-3fcd-7583-804a-ba3e3a416eeb";
+  const receiver = "01a226db-18fd-704e-8621-a44a351fc53d";
+  const peer = { ...sampleItems[0]!, from: sender, to: receiver, edgeKind: "peer",
+    targetPlanId: "plan-b", sourceTaskId: "ba-neb", targetTaskId: "ba-static",
+    summary: `等待 ${receiver} 完成，核对 Na₄Sn₃F₁₀ 的 NEB_05.dat。` };
+
+  it("resolves both UUID endpoints by plan, then session, and expands their full names", () => {
+    const label = "Ba 分支 NEB 端点及5图生成与验证";
+    const options = {
+      sessionTitles: { [sender]: sender, [receiver]: "#01a226" },
+      planTaskLabels: { "plan-b:ba-neb": label },
+      sessionTaskLabels: { [sender]: "旧步骤", [receiver]: "静态输入" },
+      taskLabels: { "ba-neb": "另一计划", "ba-static": "另一任务" },
+    };
+    const [row] = buildDisplayCommunications([peer], options);
+    expect(row).toMatchObject({ fromFullLabel: label, toLabel: "静态输入", fromId: sender, toId: receiver });
+    expect(row!.fromLabel).not.toBe(label);
+    expect(row!.brief).toContain("等待 静态输入 完成");
+    expect(row!.brief).toContain("NEB_05.dat");
+    render(<ResearchCommunicationFeed items={[peer]} {...options} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByTitle(`${label} ⇄ 静态输入`));
+    expect(screen.getByText(`${label} ⇄ 静态输入`)).toBeTruthy();
+    expect(screen.getByTestId("research-comm-item").textContent).not.toContain("01a226");
+  });
+
+  it("uses roles and safe defaults when old peer messages have no titles or headlines", () => {
+    expect(buildDisplayCommunications([{ ...peer, sourceRole: "geometry", targetRole: "inputs" }])[0])
+      .toMatchObject({ fromFullLabel: expect.stringContaining("geometry"), toFullLabel: expect.stringContaining("inputs") });
+    expect(buildDisplayCommunications([{ ...peer, sourceTaskId: null, targetTaskId: null }])[0])
+      .toMatchObject({ fromLabel: "同级 Agent", toLabel: "同级 Agent" });
+    expect(buildDisplayCommunications([{ ...peer, targetPlanId: null }])[0])
+      .toMatchObject({ fromLabel: "ba-neb", toLabel: "ba-static" });
+  });
+
+  it("keeps sibling suffixes distinct and replaces other UUIDs mentioned in the message", () => {
+    const main = "01a11111-0000-0000-0000-000000000000";
+    const unknown = "01a22222-0000-0000-0000-000000000000";
+    const [row] = buildDisplayCommunications([{ ...peer, summary: `${receiver.toUpperCase()} 向 ${main} 转达 ${unknown} 的结果` }], {
+      mainSessionId: main, sessionTitles: { [sender]: "Ba 分支｜端点验证", [receiver]: "Ba 分支｜静态输入" },
+    });
+    expect(row).toMatchObject({ fromLabel: "端点验证", toLabel: "静态输入", fullSummary: "静态输入 向 主 Agent 转达 同级 Agent 的结果" });
+  });
+
+  it("resolves bare hex session references while preserving artifact filenames", () => {
+    const hex = "abcd".repeat(8);
+    const [row] = buildDisplayCommunications([{ ...peer, from: hex, summary: `${hex} 上传 ${hex}.dat` }]);
+    expect(row).toMatchObject({ fullSummary: `ba-neb 上传 ${hex}.dat`, brief: `ba-neb 上传 ${hex}.dat` });
+  });
+
+  it("summarizes tool recipients and embedded UUIDs in ChatView", () => {
+    for (const [to, label] of [["parent", "父 Agent"], ["peers", "全组同级"], [receiver, "协作 Agent"], ["ba-neb", "ba-neb"]]) {
+      const summary = getSummary("research_communication", { to, summary: `等待 ${sender} 完成` });
+      expect(summary).toContain(label);
+      expect(summary).toContain("等待");
+      expect(summary).not.toContain("01a226");
+    }
+  });
+
   it("cleans hashes and deep file paths into concise human-readable summaries", () => {
     const cleaned = cleanCommunicationSummary(sampleItems[0]!.summary, 64);
     expect(cleaned).not.toContain("85ff189d543c84d6");

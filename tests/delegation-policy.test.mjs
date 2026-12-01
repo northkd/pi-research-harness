@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   buildDelegationGuidance,
+  buildSubagentRoutingAddendum,
   delegationPolicyDisabled,
   detectDelegationRestrictions,
   detectDelegationTools,
   mergeDelegationRestrictions,
   registerDelegationPolicy,
+  SUBAGENT_ROUTING_ADDENDUM_START,
+  SUBAGENT_ROUTING_ADDENDUM_END,
 } from '../extensions/research-loop/src/delegation-policy.mjs';
 import { scheduleResearchSubagent } from '../extensions/research-loop/src/subagent-scheduling.mjs';
 
@@ -85,8 +88,7 @@ test('standalone routing selects utility roles before bulk work and passes tier 
   const ordered = [...modelPolicy.tiers.worker.models, ...(modelPolicy.tiers.worker.fallbackChain ?? [])];
   for (let index = 1; index < ordered.length; index++) assert.ok(worker.indexOf(ordered[index - 1]) < worker.indexOf(ordered[index]));
   const commander = text.split('\n').find(line => line.startsWith('- Commander order:'));
-  const commanderOrder = modelPolicy.tiers.commander.models.join(' -> ');
-  assert.ok(commander.includes(commanderOrder));
+  assert.ok(commander.includes(modelPolicy.tiers.commander.models.join(' -> ')));
   assert.match(text, /gpt-6\.2-astra\(high\)\[1m\].*gpt-6\.2-astra\(xhigh\)\[1m\]/);
   assert.match(text, /confirmation of the exact model \+ effort before executing agy or agy-subagent/);
   assert.match(text, /contact_supervisor.*ask_user/);
@@ -284,4 +286,44 @@ test('subagent scheduler never blocks or queues subagents when dashboard refuses
     /research-subagent-launch-cancelled/,
   );
   assert.equal(created, 3);
+});
+
+test('registerDelegationPolicy front-loads compact subagent triggers into appendSystemPrompt idempotently', () => {
+  const pi = mockPi();
+  registerDelegationPolicy(pi);
+  const ev = {
+    prompt: 'Analyze the code',
+    systemPromptOptions: {
+      selectedTools: ['read', 'bash', 'subagent', 'research_dispatch'],
+      appendSystemPrompt: 'Existing operator addendum.',
+    },
+  };
+  pi.emit('before_agent_start', ev);
+  const first = ev.systemPromptOptions.appendSystemPrompt;
+  assert.ok(first.startsWith('Existing operator addendum.'));
+  assert.ok(first.includes(SUBAGENT_ROUTING_ADDENDUM_START));
+  assert.ok(first.includes(SUBAGENT_ROUTING_ADDENDUM_END));
+  assert.ok(first.includes(modelPolicy.tiers.worker.models[0]));
+  assert.ok(first.includes(modelPolicy.tiers.commander.models[0]));
+  assert.match(first, /complementary, never mutually exclusive/);
+  assert.match(first, /agent: "scout"/);
+  assert.match(first, /agent: "worker"/);
+  assert.match(first, /agent: "reviewer"/);
+
+  // Re-emitting must be idempotent (never duplicate the block).
+  pi.emit('before_agent_start', ev);
+  assert.equal(ev.systemPromptOptions.appendSystemPrompt, first);
+
+  // When subagent is absent from selectedTools, the block is stripped cleanly.
+  ev.systemPromptOptions.selectedTools = ['read', 'bash'];
+  pi.emit('before_agent_start', ev);
+  assert.equal(ev.systemPromptOptions.appendSystemPrompt, 'Existing operator addendum.');
+
+  // Read-only mode adapts addendum to read-only review/audit without write worker examples.
+  const ro = buildSubagentRoutingAddendum({
+    selectedTools: ['read', 'subagent'],
+    restrictions: detectDelegationRestrictions('Read-only mode: do not modify files.'),
+  });
+  assert.match(ro, /Read-only review/);
+  assert.doesNotMatch(ro, /agent: "worker"/);
 });

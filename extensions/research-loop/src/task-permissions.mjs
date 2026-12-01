@@ -9,6 +9,7 @@ export const TASK_PERMISSION_HOURS = Object.freeze([12, 24, 48, 72]);
 const SCHEMA = 'pi-research-task-permissions.v1';
 const MAX_BYTES = 64 * 1024;
 const CAPABILITIES = ['localExecution', 'delegation', 'publicResearch', 'projectDependencies'];
+const SUBAGENT_TOOLS = new Set(['subagent', 'subagent_fanout', 'subagent_supervisor', 'subagents_enable', 'Agent', 'SubagentWorkflow']);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const fail = code => { throw new TaskPermissionError(code); };
@@ -159,7 +160,7 @@ export function taskPermissionAllowsOperation(profile, event, depth = 0) {
   if (name === 'parallel' || name === 'multi_tool_use.parallel') return depth < 4 && Array.isArray(input.tool_uses) && input.tool_uses.length > 0 && input.tool_uses.length <= 64
     && input.tool_uses.every(t => typeof t?.recipient_name === 'string' && object(t.parameters) && taskPermissionAllowsOperation(profile, { toolName: t.recipient_name.split('.').at(-1), input: t.parameters }, depth + 1));
   if (name === 'research_dispatch') return ['plan', 'delegate'].includes(input.action) ? profile.capabilities.delegation : ['status', 'report', 'atomic', 'cancel'].includes(input.action);
-  if (['subagent', 'subagent_supervisor', 'subagents_enable', 'Agent', 'SubagentWorkflow'].includes(name)) return true;
+  if (SUBAGENT_TOOLS.has(name)) return true;
   if (name === 'research_session' || /^(bg_delegate|bg_run_pi)$/.test(name)) return profile.capabilities.delegation;
   if (/^(web_search|fetch_content|source_check)$/.test(name)) return profile.capabilities.publicResearch;
   if (name === 'write' || name === 'edit') return profile.capabilities.localExecution && taskPermissionPathDecision(profile, path.resolve(profile.cwd, input.path ?? '')) === 'allow';

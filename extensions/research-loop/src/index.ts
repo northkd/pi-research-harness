@@ -14,6 +14,8 @@ import { spawnResearchWorkflow } from './workflow-launch.mjs';
 import { readWorkbenchRecordContext, registerWorkbenchContext } from './workbench-context.mjs';
 import { observeStageTurn } from './stage-observer.mjs';
 import { registerDelegationPolicy } from './delegation-policy.mjs';
+import { registerSubagentFanout } from './subagent-fanout.mjs';
+import { registerHpcMailGuard } from './hpc-mail-guard.mjs';
 import { registerWorkbenchSessionTool } from './workbench-session-tool.mjs';
 import { registerWorkbenchDispatchTool } from './workbench-dispatch-tool.mjs';
 import { registerWorkbenchCommunicationTool } from './workbench-communication-tool.mjs';
@@ -276,6 +278,8 @@ function dispatchHint(cwd: string, state: any, packet: any) {
 }
 
 export default function registerResearchLoop(pi: ExtensionAPI) {
+  registerHpcMailGuard(pi);
+  registerSubagentFanout(pi);
   registerWorkbenchContext(pi);
   registerWorkbenchSessionTool(pi);
   registerWorkbenchDispatchTool(pi);

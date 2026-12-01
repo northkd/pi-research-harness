@@ -1,12 +1,13 @@
 import { Icon } from "@mdi/react";
 import { mdiChevronRight, mdiClose } from "@mdi/js";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { DialogPortal } from "@blackbelt-technology/pi-dashboard-client-utils/DialogPortal";
 import { LayerHostProvider } from "@blackbelt-technology/pi-dashboard-client-utils/LayerPortal";
 import { useEscapeDismiss } from "@blackbelt-technology/pi-dashboard-client-utils/escape-stack";
 import { useFocusTrap } from "@blackbelt-technology/pi-dashboard-client-utils/useFocusTrap";
 import { ResearchAgentCanvas, type CanvasSessionCluster } from "./ResearchAgentCanvas.js";
 import { humanPlanTitle, planTaskStatusMeta, summarizePlan } from "./research-plan-topology.js";
+import { buildPlanLabelLookups, cleanTaskHeadline, readableLabel, resolveAgentLabel, type AgentLabelLookups } from "./research-agent-labels.js";
 import type { ConfiguredRole, ResearchExecution, ResearchProjection } from "./research-projection.js";
 import { researchStatusLabel } from "./ResearchAgentDetail.js";
 import type {
@@ -19,7 +20,10 @@ import type {
 } from "./use-research-collaboration.js";
 
 type Controller = ReturnType<typeof useResearchCollaboration>;
-const title = (tenure: CollaborationTenure, id: string) => tenure.snapshots[id]?.title || id;
+const title = (tenure: CollaborationTenure, id: string, labels: AgentLabelLookups) => resolveAgentLabel(
+  { ...labels, mainSessionId: tenure.mainSessionId },
+  { sessionId: id, taskId: tenure.snapshots[id]?.taskId, role: tenure.snapshots[id]?.role },
+);
 
 function tenurePlans(snapshot: CollaborationSnapshot, tenure: CollaborationTenure): CollaborationPlan[] {
   const members = new Set(tenure.sessionIds.filter(id => !tenure.detachedSessionIds?.includes(id)));
@@ -27,6 +31,39 @@ function tenurePlans(snapshot: CollaborationSnapshot, tenure: CollaborationTenur
     if (plan.tenureId) return plan.tenureId === tenure.id;
     return members.has(plan.parentSessionId);
   });
+}
+
+function collaborationLabels(
+  snapshot: CollaborationSnapshot,
+  planLabels: ReturnType<typeof buildPlanLabelLookups>,
+  tenure?: CollaborationTenure,
+  pooled?: AgentLabelLookups,
+): AgentLabelLookups {
+  const sessionTitles: Record<string, string> = { ...pooled?.sessionTitles };
+  const sessionRoles: Record<string, string> = { ...pooled?.sessionRoles };
+  const sessionTaskLabels: Record<string, string> = { ...pooled?.sessionTaskLabels };
+  const sessionTaskIds: Record<string, string> = { ...pooled?.sessionTaskIds };
+  const tenures = tenure ? [tenure] : snapshot.tenures;
+  for (const row of tenures) {
+    for (const [sid, member] of Object.entries(row.snapshots ?? {})) {
+      const name = readableLabel(member.title);
+      const role = readableLabel(member.role);
+      const task = cleanTaskHeadline({ task: member.task ?? "" });
+      const taskId = readableLabel(member.taskId);
+      if (name) sessionTitles[sid] = name;
+      if (role) sessionRoles[sid] = role;
+      if (task) sessionTaskLabels[sid] = task;
+      if (taskId) sessionTaskIds[sid] = taskId;
+    }
+  }
+  return {
+    ...planLabels,
+    mainSessionId: tenure?.mainSessionId ?? snapshot.currentMainSessionId,
+    sessionTitles,
+    sessionRoles: { ...planLabels.sessionRoles, ...sessionRoles },
+    sessionTaskLabels: { ...sessionTaskLabels, ...planLabels.sessionTaskLabels },
+    sessionTaskIds: { ...sessionTaskIds, ...planLabels.sessionTaskIds },
+  };
 }
 
 function tenureCommunications(
@@ -48,6 +85,7 @@ function tenureClusters(
   tenure: CollaborationTenure,
   projection: ResearchProjection,
   plans: ReadonlyArray<CollaborationPlan> = [],
+  labels: AgentLabelLookups = {},
 ): CanvasSessionCluster[] {
   const members = new Set(tenure.sessionIds.filter(id => !tenure.detachedSessionIds?.includes(id)));
   const observed = new Map(projection.executions.filter(row => row.kind === "pi-session" && row.sessionId).map(row => [row.sessionId, row]));
@@ -89,12 +127,12 @@ function tenureClusters(
       entries.push(row);
       byRole.set(role, entries);
     }
-    return { sessionExec, title: title(tenure, id), roleObj, isCaptain: id === tenure.mainSessionId,
+    return { sessionExec, title: title(tenure, id, labels), sessionTitle: readableLabel(labels.sessionTitles?.[id]) || null, roleObj, isCaptain: id === tenure.mainSessionId,
       origin: parentId ? "lead-agent-created" : id === tenure.mainSessionId ? "user-created" : "unknown",
-      creatorSessionId: parentId, creatorLabel: parentId ? title(tenure, parentId) : undefined,
+      creatorSessionId: parentId, creatorLabel: parentId ? title(tenure, parentId, labels) : undefined,
       assignedRole: metadata.role ?? linked?.task.role,
       planId: linked?.planId,
-      planTaskId: linked?.task.id,
+      planTaskId: linked?.task.id ?? metadata.taskId,
       dependsOn: linked?.task.dependsOn,
       childSubs, childRoleGroups: [...byRole].map(([roleName, executions]) => ({
         roleName, executions, roleObj: { name: roleName, skills: [] }, latest: executions[0]!,
@@ -213,15 +251,12 @@ function DispatchQueueModal({
   if (!open) return null;
 
   const { pending, queueFeedback, clearQueueFeedback } = controller;
-  const sessionTitleMap: Record<string, string> = {};
-  for (const tenure of snapshot.tenures) {
-    for (const [sid, snap] of Object.entries(tenure.snapshots ?? {})) {
-      if (snap?.title) sessionTitleMap[sid] = snap.title;
-    }
-  }
+  const labels = collaborationLabels(snapshot, buildPlanLabelLookups(snapshot.plans));
+  const sessionTitleMap = labels.sessionTitles ?? {};
   const sessionTitle = (sessionId?: string) => {
     if (!sessionId) return "未知会话";
-    return sessionTitleMap[sessionId] || sessionId;
+    const owner = [...snapshot.tenures].reverse().find(tenure => tenure.sessionIds.includes(sessionId));
+    return resolveAgentLabel({ ...labels, mainSessionId: owner?.mainSessionId ?? snapshot.currentMainSessionId }, { sessionId });
   };
 
   const focusedPlan = focusedPlanId ? snapshot.plans.find(p => p.id === focusedPlanId) ?? null : null;
@@ -364,9 +399,11 @@ function DispatchQueueModal({
                                 </span>
                                 <span className="text-[11px] text-[var(--text-secondary)]">{reasonText}</span>
                               </div>
-                              <p className="break-words text-[var(--text-primary)]">{task.task}</p>
+                              <p className="break-words text-[var(--text-primary)]">{readableLabel(task.task) || resolveAgentLabel(labels, {
+                                sessionId: task.sessionId, planId: plan.id, taskId: task.id, role: task.role,
+                              })}</p>
                               <p className="text-[11px] text-[var(--text-tertiary)]">
-                                {humanPlanTitle(plan, sessionTitleMap)} · {owner ? `批次 #${owner.ordinal} · ${title(owner, plan.parentSessionId)}` : plan.parentSessionId}
+                                {humanPlanTitle(plan, sessionTitleMap)} · {owner ? `批次 #${owner.ordinal} · ${title(owner, plan.parentSessionId, labels)}` : sessionTitle(plan.parentSessionId)}
                               </p>
                             </div>
                             {isCurrentTenure && (
@@ -484,7 +521,7 @@ function DispatchQueueModal({
                                 <span className="text-[11px] text-[var(--text-secondary)]">{reasonText}</span>
                                 {row.model && <span className="font-mono text-[10.5px] text-[var(--text-tertiary)]">{row.model}</span>}
                               </div>
-                              {row.task && <p className="break-words text-[var(--text-primary)]">{row.task}</p>}
+                              {readableLabel(row.task) && <p className="break-words text-[var(--text-primary)]">{readableLabel(row.task)}</p>}
                               {row.parentSessionId && (
                                 <p className="text-[11px] text-[var(--text-tertiary)]">父会话：{sessionTitle(row.parentSessionId)}</p>
                               )}
@@ -900,6 +937,8 @@ export function ResearchCollaborationPanel({
   const [localQueueOpen, setLocalQueueOpen] = useState(false);
   const [localFocusedPlanId, setLocalFocusedPlanId] = useState<string | null>(null);
   const [expandedHistoricalIds, setExpandedHistoricalIds] = useState<Set<string>>(() => new Set());
+  const planLabels = useMemo(() => buildPlanLabelLookups(snapshot?.plans ?? []), [snapshot?.plans]);
+  const pooledLabels = useMemo(() => snapshot ? collaborationLabels(snapshot, planLabels) : {}, [snapshot, planLabels]);
 
   useEffect(() => {
     setRemoving(null);
@@ -965,10 +1004,7 @@ export function ResearchCollaborationPanel({
       {[...snapshot.tenures].reverse().filter(tenure => tenure.status !== "removed").map(tenure => {
         const plans = tenurePlans(snapshot, tenure);
         const communications = tenureCommunications(snapshot, tenure, plans);
-        const sessionTitles: Record<string, string> = {};
-        for (const [sid, snap] of Object.entries(tenure.snapshots ?? {})) {
-          if (snap?.title) sessionTitles[sid] = snap.title;
-        }
+        const labels = collaborationLabels(snapshot, planLabels, tenure, pooledLabels);
         const isHistorical = tenure.status === "historical";
         const isExpanded = !isHistorical || expandedHistoricalIds.has(tenure.id);
         const activeMembers = tenure.sessionIds.filter(id => !tenure.detachedSessionIds?.includes(id));
@@ -993,7 +1029,7 @@ export function ResearchCollaborationPanel({
               >
                 <Icon path={mdiChevronRight} size={0.65} className="shrink-0 text-[var(--text-tertiary)]" />
                 <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                  批次 #{tenure.ordinal} · {title(tenure, tenure.mainSessionId)}
+                  批次 #{tenure.ordinal} · {title(tenure, tenure.mainSessionId, labels)}
                 </span>
                 <span className="shrink-0 rounded-full border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-2 py-0 text-[10.5px] font-medium text-[var(--text-secondary)]">
                   历史
@@ -1018,16 +1054,19 @@ export function ResearchCollaborationPanel({
             </div>
           ) : (
             <ResearchAgentCanvas
-              clusters={tenureClusters(tenure, projection, plans)}
+              clusters={tenureClusters(tenure, projection, plans, labels)}
               plans={plans}
               communications={communications}
-              sessionTitles={sessionTitles}
+              sessionTitles={labels.sessionTitles}
+              sessionRoles={labels.sessionRoles}
+              sessionTaskLabels={labels.sessionTaskLabels}
+              sessionTaskIds={labels.sessionTaskIds}
               mainSessionId={tenure.mainSessionId}
               showPlanGate={tenure.status === "current"}
               highlightedPlanId={highlightedPlanId}
               stale={tenure.status === "current" && stale}
               overviewTitle="调度拓扑"
-              tenureTitle={`批次 #${tenure.ordinal} · ${title(tenure, tenure.mainSessionId)}`}
+              tenureTitle={`批次 #${tenure.ordinal} · ${title(tenure, tenure.mainSessionId, labels)}`}
               tenureBadge={tenure.status === "current" ? "当前" : "历史"}
               layout="tree"
               visible={visible}
