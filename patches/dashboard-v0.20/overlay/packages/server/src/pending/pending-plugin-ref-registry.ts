@@ -9,15 +9,16 @@
  * than missing it.
  *
  * Keyed by token, not cwd — token keys are unique (1:1), so there is NO
- * per-cwd FIFO cap (that cap was a per-cwd-queue artifact). Retention is a 60s
- * TTL swept on touch. A register past the TTL resolves no ref (the session is
- * unowned and consequently recovery-eligible) and ownership NEVER falls through
+ * per-cwd FIFO cap (that cap was a per-cwd-queue artifact). Retention is a 180s
+ * TTL swept on touch, covering the 120s research registration grace window.
+ * A register past the TTL resolves no ref (the session is unowned and
+ * consequently recovery-eligible) and ownership NEVER falls through
  * to a lower correlation tier — cwd never confers ownership.
  *
  * See change: detach-automation-goal-from-core.
  */
 
-export const PENDING_PLUGIN_REF_TTL_MS = 60_000;
+export const PENDING_PLUGIN_REF_TTL_MS = 180_000;
 
 /**
  * Core-managed session fields a `pluginRef` may NEVER set. This is core owning

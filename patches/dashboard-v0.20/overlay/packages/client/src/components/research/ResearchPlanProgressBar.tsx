@@ -13,6 +13,14 @@ function planPillTone(plan: PlanSummary): { icon: string; iconClass: string; cou
       statusHint: `${incomplete} 受阻`,
     };
   }
+  if (plan.isCancelled) {
+    return {
+      icon: mdiClockOutline,
+      iconClass: "text-[var(--text-tertiary)]",
+      countClass: "text-[var(--text-tertiary)]",
+      statusHint: plan.cancelled > 0 ? null : "已取消",
+    };
+  }
   if (plan.state === "ended") {
     return {
       icon: mdiCheckCircleOutline,
@@ -52,9 +60,10 @@ export function ResearchMainPlanProgress({
     phase,
     totalPlans,
     endedPlans,
-    totalTasks,
+    effectiveTotalTasks,
     endedTasks,
     completedTasks,
+    cancelledTasks,
     blockedTasks,
     failedTasks,
     inProgressTasks,
@@ -63,7 +72,7 @@ export function ResearchMainPlanProgress({
     plans,
   } = summary;
   const incompleteEnded = blockedTasks + failedTasks;
-  const incompletePercent = totalTasks > 0 ? Math.min(100 - progressPercent, Math.round((incompleteEnded / totalTasks) * 100)) : 0;
+  const incompletePercent = effectiveTotalTasks > 0 ? Math.min(100 - progressPercent, Math.round((incompleteEnded / effectiveTotalTasks) * 100)) : 0;
 
   if (compact) {
     return (
@@ -96,7 +105,8 @@ export function ResearchMainPlanProgress({
               )}
             </div>
             <span className="shrink-0 font-mono text-[var(--text-tertiary)]">
-              {completedTasks}/{totalTasks}
+              {completedTasks}/{effectiveTotalTasks}
+              {cancelledTasks > 0 && <span className="ml-1">已取消 {cancelledTasks}</span>}
               {incompleteEnded > 0 && <span className="ml-1 text-[var(--accent-red)]">({incompleteEnded}受阻)</span>}
             </span>
           </>
@@ -121,7 +131,7 @@ export function ResearchMainPlanProgress({
           <span className="text-[11px] text-[var(--text-primary)]">
             {phase === "awaiting-plan"
               ? "等待主 Agent 制定执行计划"
-              : `主 Agent Plan 进度：${endedPlans}/${totalPlans} 个 Plan 已结束 · 完成 ${completedTasks}/${totalTasks} (${progressPercent}%)`}
+              : `主 Agent Plan 进度：${endedPlans}/${totalPlans} 个 Plan 已结束 · 完成 ${completedTasks}/${effectiveTotalTasks} (${progressPercent}%)`}
           </span>
         </div>
         {totalPlans > 0 && (
@@ -136,9 +146,14 @@ export function ResearchMainPlanProgress({
                 排队中 {queuedTasks}
               </span>
             )}
-            {endedTasks > 0 && (
+            {endedTasks > cancelledTasks && (
               <span className="rounded border px-1.5 py-0 border-emerald-500/25 bg-emerald-500/10 text-[var(--accent-green)]">
-                已结束 {endedTasks}
+                已结束 {endedTasks - cancelledTasks}
+              </span>
+            )}
+            {cancelledTasks > 0 && (
+              <span className="rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-1.5 py-0 text-[var(--text-tertiary)]">
+                已取消 {cancelledTasks}
               </span>
             )}
             {incompleteEnded > 0 && (
@@ -196,7 +211,8 @@ export function ResearchMainPlanProgress({
                   <span className={`text-[10px] ${tone.countClass}`}>{tone.statusHint}</span>
                 )}
                 <span className={`font-mono text-[10px] ${tone.countClass}`}>
-                  {plan.completed}/{plan.total}
+                  {plan.effectiveTotal > 0 || !plan.isCancelled ? `${plan.completed}/${plan.effectiveTotal}` : ""}
+                  {plan.cancelled > 0 && `${plan.effectiveTotal > 0 ? " · " : ""}已取消 ${plan.cancelled}`}
                 </span>
               </button>
             );

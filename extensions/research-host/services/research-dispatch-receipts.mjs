@@ -1,6 +1,6 @@
 /** Idempotent hand-off of durable dispatcher wakeups. Native prompt history is
  * consulted on bridge restart; socket retries reuse the same bounded receipt id. */
-export const isResearchDispatchReceiptId = value => typeof value === 'string' && /^(?:research-dispatch-receipt-dispatch-[a-f0-9]{40}|research-message-message-[a-f0-9]{48})$/.test(value);
+export const isResearchDispatchReceiptId = value => typeof value === 'string' && /^(?:research-dispatch-(?:receipt-dispatch|reopen)-[a-f0-9]{40}|research-message-message-[a-f0-9]{48})$/.test(value);
 const textOf = entry => {
   const message = entry?.message ?? entry;
   if (message?.role !== 'user') return '';
@@ -13,7 +13,8 @@ export function createResearchReceiptHandler(options) {
     const id = message?.promptId, sessionId = options.getSessionId();
     if (message?.type !== 'send_prompt' || !isResearchDispatchReceiptId(id) || message.sessionId !== sessionId) return options.handle(message);
     const prefixes = id.startsWith('research-message-')
-      ? ['research_communication receipt', 'research_communication peer'] : ['research_dispatch receipt'];
+      ? ['research_communication receipt', 'research_communication peer']
+      : [id.startsWith('research-dispatch-reopen-') ? 'research_dispatch reopen' : 'research_dispatch receipt'];
     const marker = prefixes.map(prefix => `[${prefix} ${id}]`).find(value => message.text?.startsWith(value));
     if (!marker) return options.handle(message);
     const key = `${sessionId}:${id}`;

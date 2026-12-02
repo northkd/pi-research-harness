@@ -30,6 +30,9 @@ export interface PlanSummary {
   total: number;
   ended: number;
   completed: number;
+  cancelled: number;
+  effectiveTotal: number;
+  isCancelled: boolean;
   blocked: number;
   failed: number;
   inProgress: number;
@@ -47,6 +50,8 @@ export interface PlansAggregateSummary {
   totalTasks: number;
   endedTasks: number;
   completedTasks: number;
+  cancelledTasks: number;
+  effectiveTotalTasks: number;
   blockedTasks: number;
   failedTasks: number;
   inProgressTasks: number;
@@ -159,9 +164,9 @@ const ENDED_STATUSES = new Set([
 ]);
 const QUEUED_STATUSES = new Set(["queued", "pending", "waiting"]);
 const BLOCKED_STATUSES = new Set(["blocked"]);
-const FAILED_STATUSES = new Set(["failed", "error", "cancelled", "canceled", "stopped"]);
+const FAILED_STATUSES = new Set(["failed", "error", "stopped"]);
 
-export type PlanTaskStatusTone = "completed" | "blocked" | "failed" | "queued" | "in_progress";
+export type PlanTaskStatusTone = "completed" | "cancelled" | "blocked" | "failed" | "queued" | "in_progress";
 
 export interface PlanTaskStatusMeta {
   tone: PlanTaskStatusTone;
@@ -170,8 +175,11 @@ export interface PlanTaskStatusMeta {
   incomplete: boolean;
 }
 
-export function planTaskStatusMeta(rawStatus?: string): PlanTaskStatusMeta {
+export function planTaskStatusMeta(rawStatus?: string, error?: string): PlanTaskStatusMeta {
   const normalized = (rawStatus ?? "").toLowerCase();
+  if (normalized === "cancelled" || normalized === "canceled" || (normalized === "blocked" && error === "research-dispatch-cancelled")) {
+    return { tone: "cancelled", label: "已取消", shortLabel: "已取消", incomplete: false };
+  }
   if (normalized === "completed" || normalized === "complete") {
     return { tone: "completed", label: "已完成", shortLabel: "完成", incomplete: false };
   }
@@ -271,13 +279,19 @@ export function summarizePlan(
     error: task.error,
     summary: task.summary,
   }));
-  const blocked = tasks.filter(task => BLOCKED_STATUSES.has((task.rawStatus ?? "").toLowerCase())).length;
-  const failed = tasks.filter(task => FAILED_STATUSES.has((task.rawStatus ?? "").toLowerCase())).length;
-  const completed = tasks.filter(task => task.state === "ended" && !BLOCKED_STATUSES.has((task.rawStatus ?? "").toLowerCase()) && !FAILED_STATUSES.has((task.rawStatus ?? "").toLowerCase())).length;
-  const ended = completed + blocked + failed;
+  const taskTones = tasks.map(task => planTaskStatusMeta(task.rawStatus, task.error).tone);
+  const cancelled = taskTones.filter(tone => tone === "cancelled").length;
+  const blocked = taskTones.filter(tone => tone === "blocked").length;
+  const failed = taskTones.filter(tone => tone === "failed").length;
+  const completed = taskTones.filter(tone => tone === "completed").length;
+  const ended = completed + cancelled + blocked + failed;
   const inProgress = tasks.filter(task => task.state === "in_progress").length;
   const queued = tasks.filter(task => task.state === "queued").length;
   const total = tasks.length;
+  const effectiveTotal = total - cancelled;
+  const rawStatus = (plan.status ?? "").toLowerCase();
+  const isCancelled = rawStatus === "cancelled" || rawStatus === "canceled"
+    || (rawStatus === "blocked" && plan.error === "research-dispatch-cancelled" && blocked === 0 && failed === 0);
 
   let state: WorkTriState = "in_progress";
   if (total === 0) {
@@ -297,11 +311,16 @@ export function summarizePlan(
     total,
     ended,
     completed,
+    cancelled,
+    effectiveTotal,
+    isCancelled,
     blocked,
     failed,
     inProgress,
     queued,
-    progressPercent: total > 0 ? Math.round((completed / total) * 100) : state === "ended" ? 100 : 0,
+    progressPercent: effectiveTotal > 0
+      ? Math.round((completed / effectiveTotal) * 100)
+      : cancelled > 0 || isCancelled ? 0 : state === "ended" ? 100 : 0,
     tasks,
   };
 }
@@ -331,6 +350,8 @@ export function summarizePlansForScope(
   const totalTasks = summaries.reduce((sum, plan) => sum + plan.total, 0);
   const endedTasks = summaries.reduce((sum, plan) => sum + plan.ended, 0);
   const completedTasks = summaries.reduce((sum, plan) => sum + plan.completed, 0);
+  const cancelledTasks = summaries.reduce((sum, plan) => sum + plan.cancelled, 0);
+  const effectiveTotalTasks = totalTasks - cancelledTasks;
   const blockedTasks = summaries.reduce((sum, plan) => sum + plan.blocked, 0);
   const failedTasks = summaries.reduce((sum, plan) => sum + plan.failed, 0);
   const inProgressTasks = summaries.reduce((sum, plan) => sum + plan.inProgress, 0);
@@ -346,11 +367,15 @@ export function summarizePlansForScope(
     totalTasks,
     endedTasks,
     completedTasks,
+    cancelledTasks,
+    effectiveTotalTasks,
     blockedTasks,
     failedTasks,
     inProgressTasks,
     queuedTasks,
-    progressPercent: totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : phase === "completed" ? 100 : 0,
+    progressPercent: effectiveTotalTasks > 0
+      ? Math.round((completedTasks / effectiveTotalTasks) * 100)
+      : cancelledTasks > 0 || summaries.some(plan => plan.isCancelled) ? 0 : phase === "completed" ? 100 : 0,
     plans: summaries,
   };
 }
@@ -562,7 +587,7 @@ function nodeDimensions(item: TopologyItem): { width: number; height: number } {
   switch (item.kind) {
     case "session": {
       if (item.cluster.isCaptain) return { width: 264, height: 118 };
-      const taskTone = item.planTask ? planTaskStatusMeta(item.planTask.rawStatus).tone : null;
+      const taskTone = item.planTask ? planTaskStatusMeta(item.planTask.rawStatus, item.planTask.error).tone : null;
       const hasAlertOrDuty =
         Boolean(item.cluster.workflowDuty) ||
         Boolean(

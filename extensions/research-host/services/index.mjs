@@ -25,6 +25,7 @@ export function createResearchServices(deps) {
   let dispatch;
   let communication;
   let collaboration;
+  const isWaitingCoordinator = (id, tenureId) => dispatch?.isWaitingCoordinator(id, tenureId) ?? false;
 
   const sessions = createResearchSessionService({
     store: createResearchSessionStore(path.join(deps.privateDir, 'session-reservations')),
@@ -45,11 +46,12 @@ export function createResearchServices(deps) {
     beforeSpawn: deps.beforeLaunch,
     spawnStrategy: deps.spawnStrategy,
     isCompleted: token => (dispatch?.isCompleted(token) ?? false) || (communication?.isCompleted(token) ?? false),
-    isWaitingCoordinator: id => dispatch?.isWaitingCoordinator(id) ?? false,
+    isWaitingCoordinator,
     isRecoveringSession: session => dispatch?.isRecoveringSession(session) ?? false,
     unregisteredReservations: () => dispatch?.unregisteredReservations() ?? [],
     ...(managed ? {
       getSchedulingPolicy: input => collaboration.getSchedulingPolicy(input),
+      checkSchedulingCapacity: input => collaboration.checkSchedulingCapacity(input),
       assertDispatchAllowed: input => collaboration.assertDispatchAllowed(input),
       acquireSchedulingReservation: input => collaboration.acquireSchedulingReservation(input),
       releaseSchedulingReservation: token => collaboration.releaseSchedulingReservation(token),
@@ -82,6 +84,7 @@ export function createResearchServices(deps) {
     activateSession: sessions.activate,
     releaseSession: sessions.release,
     resumeSession: deps.resumeSession,
+    isSessionProcessGone: deps.isSessionProcessGone,
     clearTerminalReport: (token, reopenedById) => communication?.clearTerminalReport?.(token, reopenedById),
     hasOpenParentRequest: id => communication?.hasOpenParentRequest?.(id) ?? false,
     bindDeferredPeerMessages: input => communication.bindDeferredPeerMessages(input),
@@ -90,6 +93,7 @@ export function createResearchServices(deps) {
     beforeLaunch: deps.beforeLaunch,
     ...(managed ? {
       getSchedulingPolicy: input => collaboration.getSchedulingPolicy(input),
+      checkSchedulingCapacity: input => collaboration.checkSchedulingCapacity(input),
       assertDispatchAllowed: input => collaboration.assertDispatchAllowed(input),
     } : {}),
     principalForSession,
@@ -143,6 +147,7 @@ export function createResearchServices(deps) {
     manageQueue: input => dispatch.manageQueue(input),
     suspendSessions: (ids, reason, tenureId) => dispatch.suspendSessions(ids, reason, tenureId),
     isSessionCompleted: token => dispatch.isCompleted(token) || communication.isCompleted(token),
+    isWaitingCoordinator,
     isRecoveringSession: session => dispatch.isRecoveringSession(session),
     onChanged: () => dispatch.tick(),
     sendMainTask: deps.notifyParent,

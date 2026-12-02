@@ -18,8 +18,9 @@
  *     register carrying the same token can neither consume it again nor fall
  *     through to the cwd FIFO (`wasSpawnConsumed` is true).
  *
- * Both paths share the 60 s TTL. The token map is additionally capped; the
- * legacy per-cwd FIFO keeps its original cap of 8. In-memory only, never
+ * Both paths share the 180 s TTL, covering the 120 s research registration
+ * grace window. The token map is additionally capped. The legacy per-cwd FIFO
+ * keeps its original cap of 8. In-memory only, never
  * persisted across restarts.
  *
  * The documented integration point for non-WS callers is the optional third
@@ -43,11 +44,11 @@ interface PendingTokenPrompt extends PendingPrompt {
   cwd: string;
 }
 
-export const PENDING_INITIAL_PROMPT_TTL_MS = 60_000;
+export const PENDING_INITIAL_PROMPT_TTL_MS = 180_000;
 export const PENDING_INITIAL_PROMPT_QUEUE_CAP = 8;
 /** Upper bound for a token-bound first prompt. Keeps a spawn request bounded. */
 export const PENDING_INITIAL_PROMPT_MAX_BYTES = 16 * 1024;
-/** Token entries live at most 60 s, but a burst still needs a hard ceiling. */
+/** Token entries live at most 180 s, but a burst still needs a hard ceiling. */
 export const PENDING_INITIAL_PROMPT_TOKEN_CAP = 64;
 
 export interface PendingInitialPromptRegistry {

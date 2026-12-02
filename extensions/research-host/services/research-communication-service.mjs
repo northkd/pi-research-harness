@@ -226,7 +226,7 @@ export function createResearchCommunicationService(deps) {
     let fromHistory = false;
     if ((!other || ENDED.has(other.status)) && allowInactiveChild) {
       const historic = (deps.history?.() ?? []).find(row => row.id === target);
-      if (historic) { other = historic; fromHistory = true; }
+      if (historic) { other = { ...historic, status: 'ended' }; fromHistory = true; }
     }
     if (!other) fail(404, 'recipient-not-found');
     let checked;
@@ -250,13 +250,16 @@ export function createResearchCommunicationService(deps) {
     return checked;
   }
   const hasReport = (token, status = 'completed') => [...messages.values()].some(row => row.kind === 'result' && row.spawnToken === token && row.status === status && !row.resumedBy);
-  function childrenPending(verified) {
+  function childrenPending(verified, reportingAssignment) {
     return (deps.listSessions?.() ?? []).some(child => {
       const p = researchProvenanceOf(child);
-      return p?.parentSessionId === verified.parent.id && p.charterHash === verified.charterHash
-        && p.adoptionId === verified.adoptionId
-        && !hasReport(p.spawnToken) && !deps.isAssignmentCompleted?.(p.spawnToken);
-    }) || deps.childrenPending?.(verified.parent.id) === true;
+      if (p?.parentSessionId !== verified.parent.id || p.charterHash !== verified.charterHash || p.adoptionId !== verified.adoptionId) return false;
+      // reportAssignment checks the durable plan, including failures and clean
+      // cancellations. Direct children still need their own completion receipt.
+      if (reportingAssignment && p.dispatchId && p.taskId &&
+          deps.getPeerTask?.({ planId: p.dispatchId, taskId: p.taskId })?.sessionId === child.id) return false;
+      return !hasReport(p.spawnToken) && !deps.isAssignmentCompleted?.(p.spawnToken);
+    }) || (!reportingAssignment && deps.childrenPending?.(verified.parent.id) === true);
   }
   function childrenRunning(verified) {
     return (deps.listSessions?.() ?? []).some(child => {
@@ -461,8 +464,8 @@ export function createResearchCommunicationService(deps) {
       if (terminal && terminal.fingerprint !== fingerprint) fail(409, 'terminal-report-conflict');
       existing ??= terminal;
     }
-    if (!existing && body.action === 'report' && body.status === 'completed' && childrenPending(verified)) fail(409, 'children-pending');
     const assignmentReported = body.action === 'report' && p?.dispatchId && p?.taskId && TERMINAL.has(body.status);
+    if (!existing && body.action === 'report' && body.status === 'completed' && childrenPending(verified, assignmentReported)) fail(409, 'children-pending');
     if (assignmentReported) {
       if (!deps.reportAssignment) fail(503, 'dispatcher-unavailable');
       await deps.reportAssignment({ ...input, body: { sessionId: verified.parent.id, action: 'report', status: body.status, summary: body.summary, evidence } });

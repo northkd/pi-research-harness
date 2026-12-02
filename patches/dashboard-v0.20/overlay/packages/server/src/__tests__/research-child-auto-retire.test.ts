@@ -61,6 +61,42 @@ function makeProvenance(overrides: Partial<ResearchSessionProvenance> = {}): Res
 }
 
 describe("createResearchChildAutoRetire", () => {
+  it.each([
+    ["grace", "instance"], ["grace", "reactivation"],
+    ["terminate", "instance"], ["terminate", "reactivation"],
+  ])("preserves a reopened worker when %s is interrupted by %s", async (phase, change) => {
+    let clock = 1_000;
+    let child = makeSession({ id: "worker-reopened", researchSession: makeProvenance() });
+    let reactivated = false;
+    const reopen = () => {
+      if (change === "instance") child = { ...child, pid: 9999, pidRecordedAt: 2_000 };
+      else reactivated = true;
+    };
+    const terminate = vi.fn(async () => {
+      if (phase === "terminate") reopen();
+      return { outcome: "confirmed-dead" as const, terminated: true, pid: 4242 };
+    });
+    const unregisterIfAlive = vi.fn();
+    const retire = createResearchChildAutoRetire({
+      listSessions: () => [child], getSession: () => child,
+      isSessionCompleted: () => true, isCurrentMainSession: () => false,
+      hasActiveChildren: () => false, hasOpenRequests: () => false,
+      hasReactivatedReservation: () => reactivated,
+      hasPendingUiRequest: () => false, hasPendingPromptRequests: () => false,
+      sendShutdownHint: () => true, terminate, unregisterIfAlive,
+      signalZero: () => "alive", settleGraceMs: 0, shutdownGraceMs: 10,
+      now: () => clock, sleep: async ms => {
+        clock += ms;
+        if (phase === "grace") reopen();
+      }, log: () => {}, warn: () => {},
+    });
+    await retire.sweep();
+    expect(terminate).toHaveBeenCalledTimes(phase === "terminate" ? 1 : 0);
+    expect(unregisterIfAlive).not.toHaveBeenCalled();
+    expect(child.status).toBe("idle");
+    retire.dispose();
+  });
+
   it("retires a completed idle Multi-Agent child after the settle grace window and unregisters if still alive", async () => {
     let clock = 10_000;
     const child = makeSession({ id: "worker-1", pid: 9001, researchSession: makeProvenance() });
@@ -412,7 +448,7 @@ describe("res-workflow route integration for Multi-Agent auto-retirement", () =>
       spawn,
       isResolverActive: () => false,
       privateDir,
-      researchLoopRoot: process.env.PI_RESEARCH_LOOP_ROOT ?? fileURLToPath(new URL("../../../../../../extensions/research-loop", import.meta.url)),
+      researchLoopRoot: fileURLToPath(new URL("../../../../../releases/harness-0.20-ee2e0e0/extensions/research-loop", import.meta.url)),
       sendShutdownHint: (id) => { hinted.push(id); return true; },
       terminateSession: async (id) => {
         terminated.push(id);

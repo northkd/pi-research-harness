@@ -160,7 +160,7 @@ export function createResearchChildAutoRetire(
     try {
       const allSessions = deps.listSessions();
       const fresh = deps.getSession(sessionId);
-      if (!isEligible(fresh, allSessions) || !fresh) {
+      if (!isEligible(fresh, allSessions) || !fresh || instanceKey(fresh) !== key) {
         eligibleSince.delete(sessionId);
         return;
       }
@@ -178,6 +178,15 @@ export function createResearchChildAutoRetire(
       }
       if (disposed) return;
 
+      const current = deps.getSession(sessionId);
+      const token = provenanceOf(fresh)?.spawnToken;
+      if (!current || instanceKey(current) !== key || !token
+          || deps.hasReactivatedReservation?.(token) || !deps.isSessionCompleted(token)
+          || current.status !== "ended" && !isEligible(current, deps.listSessions())) {
+        eligibleSince.delete(sessionId);
+        return;
+      }
+
       const result = await deps.terminate(sessionId, {
         graceMs: 0,
         verifyIdentity: true,
@@ -188,7 +197,7 @@ export function createResearchChildAutoRetire(
         eligibleSince.delete(sessionId);
         attempts.delete(key);
         const after = deps.getSession(sessionId);
-        if (after && after.status !== "ended") {
+        if (after && instanceKey(after) === key && isEligible(after, deps.listSessions())) {
           deps.unregisterIfAlive?.(sessionId);
         }
         log(

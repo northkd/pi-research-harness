@@ -45,6 +45,39 @@ function cluster(id: string, isCaptain = false, parentId?: string): TopologySess
 }
 
 describe("research-plan-topology", () => {
+  it("counts cancelled tasks separately and completes the remaining effective work", () => {
+    for (const status of ["cancelled", "canceled", "blocked"]) {
+      expect(planTaskStatusMeta(status, "research-dispatch-cancelled")).toEqual({
+        tone: "cancelled", label: "已取消", shortLabel: "已取消", incomplete: false,
+      });
+    }
+    expect(planTaskStatusMeta("blocked", "research-dispatch-registration-unconfirmed")).toEqual({
+      tone: "blocked", label: "受阻 · 未完成", shortLabel: "受阻", incomplete: true,
+    });
+    expect(planTaskStatusMeta("failed", "research-dispatch-cancelled").tone).toBe("failed");
+    const cancelledPlan: CollaborationPlan = {
+      id: "cancelled", parentSessionId: "s-main", status: "blocked", error: "research-dispatch-cancelled",
+      tasks: [{ id: "unused", role: "review", task: "Optional branch", status: "blocked", error: "research-dispatch-cancelled" }],
+    };
+    expect(summarizePlan(cancelledPlan)).toMatchObject({
+      state: "ended", total: 1, ended: 1, cancelled: 1, effectiveTotal: 0,
+      completed: 0, blocked: 0, failed: 0, isCancelled: true, progressPercent: 0,
+    });
+    const mixedPlan: CollaborationPlan = { ...cancelledPlan, id: "mixed", tasks: [
+      { id: "done", role: "review", task: "Verified evidence", status: "completed" }, ...cancelledPlan.tasks,
+    ] };
+    expect(summarizePlan(mixedPlan)).toMatchObject({ completed: 1, cancelled: 1, effectiveTotal: 1, progressPercent: 100 });
+    const aggregate = summarizePlansForScope([cancelledPlan, mixedPlan]);
+    expect(aggregate).toMatchObject({
+      phase: "completed", totalTasks: 3, endedTasks: 3, completedTasks: 1, cancelledTasks: 2,
+      effectiveTotalTasks: 1, blockedTasks: 0, failedTasks: 0, progressPercent: 100,
+    });
+    expect(summarizePlansForScope([cancelledPlan]).progressPercent).toBe(0);
+    const failedPlan = { ...mixedPlan, tasks: [...mixedPlan.tasks,
+      { id: "failed", role: "review", task: "Missing evidence", status: "failed", error: "research-dispatch-worker-ended-without-report" },
+    ] };
+    expect(summarizePlan(failedPlan)).toMatchObject({ isCancelled: false, failed: 1, cancelled: 1, effectiveTotal: 2, progressPercent: 50 });
+  });
   it("recognizes machine identifiers and derives plan titles from the first task sentence", () => {
     const uuid = "01A226DD-3FCD-7583-804A-BA3E3A416EEB";
     for (const id of [uuid, `session-${uuid}`, "a".repeat(24), "#01A226", "dispatch-04fade", "message-12ab"]) {

@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { RESEARCH_SESSION_LIMITS } from './research-session-service.mjs';
+import { RESEARCH_SESSION_LIMITS, assertMultiAgentCapacity } from './research-session-service.mjs';
 
 export const COLLABORATION_SCHEMA = 'pi-research-collaboration.v1';
 export const COLLABORATION_DEFAULT_LIMITS = Object.freeze({ maxMultiAgents: 4, maxSubagents: 3 });
@@ -388,31 +388,11 @@ export function createResearchCollaborationService(deps) {
     return null;
   }
 
-  /** A Multi-agent has ONE shared pool for native subagents and spawned child
-   * sessions. This same mutex admits both paths; two independent counters would
-   * allow each path to consume all three slots. Registered ids/tokens dedupe. */
-  function occupied(state, parentId, { includeNative, includeSessions, excludeToken } = {}) {
-    const keys = new Set();
-    const observed = allSessions().filter(row => sameScopeRow(row, state));
-    const completed = token => !!token && deps.isSessionCompleted?.(token) === true;
-    if (includeNative) for (const row of state.nativeQueue) {
-      if (row.parentSessionId !== parentId || terminalNative(row) || row.status === 'queued') continue;
-      keys.add(row.childSessionId ? `session:${row.childSessionId}` : `native:${row.id}`);
-    }
-    if (includeSessions) {
-      for (const row of observed) {
-        const p = provenance(row);
-        if (p?.parentSessionId !== parentId || p.workflowCwd !== state.cwd || p.spawnToken === excludeToken || completed(p.spawnToken) || !live(row) && !deps.isRecoveringSession?.(row)) continue;
-        keys.add(`session:${row.id}`);
-      }
-      for (const reservation of state.sessionReservations ?? []) {
-        if (reservation.parentSessionId !== parentId || reservation.status === 'released' || reservation.spawnToken === excludeToken || completed(reservation.spawnToken) && !reservation.reactivated) continue;
-        const registered = observed.find(row => provenance(row)?.spawnToken === reservation.spawnToken);
-        if (registered && ['ended', 'closed', 'archived'].includes(registered.status) && (registered.dataUnavailable !== true || registered.live === false) && !deps.isRecoveringSession?.(registered)) continue;
-        keys.add(registered ? `session:${registered.id}` : `spawn:${reservation.spawnToken}`);
-      }
-    }
-    return keys.size;
+  function checkSchedulingCapacity({ parent, verified, policy, ...admission }) {
+    const state = stateForLaunch(parent, verified);
+    assertMultiAgentCapacity({ ...admission, policy, parent, rows: allSessions().filter(row => sameScopeRow(row, state)),
+      reservations: state.sessionReservations, legacySessionIds: currentOf(state)?.sessionIds,
+      isCompleted: deps.isSessionCompleted, isWaitingCoordinator: deps.isWaitingCoordinator, isRecoveringSession: deps.isRecoveringSession });
   }
   async function acquireSchedulingReservation(input) {
     return serial(() => {
@@ -436,7 +416,7 @@ export function createResearchCollaborationService(deps) {
           if (existing.spawnToken !== spawnToken) fail(409, 'research-session-launch-recovery-required');
           if (input.reactivation !== true || existing.reactivated) return;
           // A pre-upgrade terminal receipt may already have excluded this old
-          // reservation from occupancy. Re-activation must recheck native seats,
+          // reservation from occupancy. Re-activation must recheck capacity,
           // not treat the leftover row as a currently held execution lease.
         } else {
           if (existing.spawnToken === spawnToken && input.reactivation !== true) fail(409, 'research-session-launch-already-released');
@@ -447,9 +427,7 @@ export function createResearchCollaborationService(deps) {
         // acquiring another slot. A released reservation is safe to replace.
         state.sessionReservations.splice(state.sessionReservations.indexOf(existing), 1);
       }
-      const active = occupied(state, parent.id, { includeSessions: true, includeNative: !settings.isMainAgent, excludeToken: spawnToken });
-      const limit = settings.isMainAgent ? settings.maxMultiAgents : settings.maxSubagents;
-      if (active >= limit) fail(409, 'research-session-concurrency-limit');
+      checkSchedulingCapacity({ parent, verified, policy: settings, ownToken: spawnToken, pending: input.pending });
       state.sessionReservations.push({ parentSessionId: parent.id, requestId, spawnToken, tenureId: settings.tenureId, status: 'reserved', createdAt: at(), ...(input.reactivation === true ? { reactivated: true } : {}) });
       save(state);
     });
@@ -521,7 +499,8 @@ export function createResearchCollaborationService(deps) {
         if (row) state.nativeQueue.splice(state.nativeQueue.indexOf(row), 1);
         row = replacement; state.nativeQueue.push(row); changed = true;
       }
-      const active = occupied(state, parent.id, { includeNative: true, includeSessions: !settings.isMainAgent });
+      const active = new Set(state.nativeQueue.filter(item => item.parentSessionId === parent.id && !terminalNative(item) && item.status !== 'queued')
+        .map(item => item.childSessionId ? `session:${item.childSessionId}` : `native:${item.id}`)).size;
       const waiting = state.nativeQueue.filter(item => item.parentSessionId === parent.id && item.status === 'queued').sort((a, b) => a.rank - b.rank);
       const position = waiting.indexOf(row);
       if (active < settings.maxSubagents && position === 0) {
@@ -540,5 +519,5 @@ export function createResearchCollaborationService(deps) {
     || (state.sessionReservations ?? []).some(row => row.parentSessionId === sessionId && row.status !== 'released'));
   const hasReactivatedReservation = spawnToken => !!spawnToken && [...states.values()].some(state =>
     (state.sessionReservations ?? []).some(row => row.spawnToken === spawnToken && row.status !== 'released' && row.reactivated === true));
-  return { snapshot, mutate, native, getSchedulingPolicy: policy, assertDispatchAllowed, assertParticipationAllowed, isKnownManaged, retainedBinding, acquireSchedulingReservation, releaseSchedulingReservation, isCurrentMainSession, hasActiveChildren, hasReactivatedReservation };
+  return { snapshot, mutate, native, getSchedulingPolicy: policy, checkSchedulingCapacity, assertDispatchAllowed, assertParticipationAllowed, isKnownManaged, retainedBinding, acquireSchedulingReservation, releaseSchedulingReservation, isCurrentMainSession, hasActiveChildren, hasReactivatedReservation };
 }

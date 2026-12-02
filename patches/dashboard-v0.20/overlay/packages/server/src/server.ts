@@ -17,7 +17,7 @@ import type { ExitIntent } from "@blackbelt-technology/pi-dashboard-shared/boot-
 import { isRecoveryAllowed } from "@blackbelt-technology/pi-dashboard-shared/boot-state.js";
 import { findBundledExtension, registerBridgeExtension } from "@blackbelt-technology/pi-dashboard-shared/bridge-register.js";
 import type { PackageOperationCompleteMessage, ServerToBrowserMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
-import type { AuthConfig, DashboardConfig } from "@blackbelt-technology/pi-dashboard-shared/config.js";
+import type { AuthConfig, DashboardConfig, SpawnStrategy } from "@blackbelt-technology/pi-dashboard-shared/config.js";
 import { CONFIG_DIR, CONFIG_FILE, getPluginConfig as getPluginConfigFromFile, loadConfig, resolvePublicBaseUrls, writeConfigFileSecure } from "@blackbelt-technology/pi-dashboard-shared/config.js";
 import { CustomEventGroupsStore } from "@blackbelt-technology/pi-dashboard-shared/custom-event-groups-store.js";
 import { parseFileHandlerClaimKey } from "@blackbelt-technology/pi-dashboard-shared/dashboard-plugin/file-handler.js";
@@ -26,6 +26,7 @@ import type { HostAction, HostResource, Principal } from "@blackbelt-technology/
 import { advertiseDashboard, createBrowser, type DashboardBrowser, type DiscoveredServer, resolveAdvertisedAddresses, stopAdvertising } from "@blackbelt-technology/pi-dashboard-shared/mdns-discovery.js";
 import { DEFAULT_MEMORY_LIMITS } from "@blackbelt-technology/pi-dashboard-shared/memory-limits.js";
 import { setWindowsGitSourceSetting } from "@blackbelt-technology/pi-dashboard-shared/platform/git-source.js";
+import { isProcessAlive } from "@blackbelt-technology/pi-dashboard-shared/platform/process.js";
 import {
   deregisterPluginBridge,
   reconcilePluginBridgePackages,
@@ -141,6 +142,7 @@ import { createWsUpgradeRejectLogger } from "./auth/ws-upgrade-reject-log.js";
 import {
   buildDispatchReloadContext,
   forceKillSession,
+  isSessionProcessGone,
   type ReloadHostContext,
   respawnForRuntimeSwap,
 } from "./browser-handlers/session-action-handler.js";
@@ -266,7 +268,7 @@ import { registerDoctorRoutes } from "./routes/doctor-routes.js";
 import { registerFileRoutes } from "./routes/file-routes.js";
 import { registerFolderProjectRoutes } from "./routes/folder-project-routes.js";
 import { registerResWorkflowRoutes } from "./routes/res-workflow-routes.js";
-import { registerResWorkflowResearchSessionRoutes } from "./routes/res-workflow-research-session-routes.js";
+import { createResearchSessionResumer, registerResWorkflowResearchSessionRoutes } from "./routes/res-workflow-research-session-routes.js";
 import { registerScienceViewerRoutes } from "./routes/science-viewer-routes.js";
 import { registerScienceInstancesRoutes } from "./routes/science-instances-routes.js";
 import type { ScienceInstancesHost } from "@blackbelt-technology/pi-dashboard-shared/science-instances.js";
@@ -355,7 +357,7 @@ import { setLocalAcpHost, spawnAcpSession, validatePluginAcpSpawn } from "./spaw
 import { CwdPolicyRegistry } from "./spawn-process/cwd-policy.js";
 import { keeperOptsFromSpawnResult } from "./spawn-process/headless-pid-registry.js";
 import { createIdleTimer } from "./spawn-process/idle-timer.js";
-import { getKeeperManager, setCwdPolicyRegistry, spawnPiSession } from "./spawn-process/process-manager.js";
+import { getKeeperManager, setCwdPolicyRegistry, spawnPiSession, type SpawnResult } from "./spawn-process/process-manager.js";
 import { removePid, writePid } from "./spawn-process/server-pid.js";
 import { createSessionTerminator } from "./spawn-process/session-terminator.js";
 import { registerSpawnEnvContributorForPlugin, setSpawnEnvPluginEnabledCheck } from "./spawn-process/spawn-env-contributors.js";
@@ -2673,8 +2675,29 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     sessionManager,
     headlessPidRegistry: browserGateway.headlessPidRegistry,
   });
+  const isResearchSessionProcessGone = (id: string) => isSessionProcessGone(id,
+    sid => piGateway.isSessionConnected(sid),
+    sid => {
+      // Headless keepers use a transport UUID. The registry links that
+      // transport's actual process to the native worker's session id.
+      const pid = browserGateway.headlessPidRegistry.getPid(sid);
+      if (pid !== undefined && isProcessAlive(pid)) return true;
+      try { return getKeeperManager().isKeeperAlive(sid); }
+      catch { return false; }
+    });
+  const trackResearchSpawn = (cwd: string, result: SpawnResult,
+    strategy: SpawnStrategy = loadConfig().spawnStrategy, registrationTimeoutMs?: number) => {
+    if (!result.success) return;
+    armSpawnWatchdog(cwd, strategy, result, undefined, registrationTimeoutMs);
+    if (result.process && result.pid) {
+      browserGateway.headlessPidRegistry.register(
+        result.pid, cwd, result.process, result.spawnToken, keeperOptsFromSpawnResult(result));
+    }
+    if (result.dashboardSpawned) pendingDashboardSpawns.set(cwd, (pendingDashboardSpawns.get(cwd) ?? 0) + 1);
+  };
   const researchCollaboration = registerResWorkflowResearchSessionRoutes(fastify, {
     networkGuard, sessionManager,
+    isSessionProcessGone: isResearchSessionProcessGone,
     history: resWorkflowAccessDeps.history,
     connection: access => resWorkflowService.connection(access),
     joinParticipant: (access, id) => resWorkflowParticipants!.join(access, id, "manual"),
@@ -2706,44 +2729,19 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     pendingPluginRefRegistry, pendingPrincipalOwnerRegistry,
     initialPrompts: pendingInitialPromptRegistry,
     spawn: (cwd, options) => spawnPiSession(cwd, options),
-    resumeSession: async (session) => {
-      if (!session?.cwd || !session?.sessionFile || !fs.existsSync(session.sessionFile)) {
-        return { success: false, message: "session file unavailable for resume" };
-      }
-      pendingResumeIntents.record(session.id, "front");
-      const strategy = loadConfig().spawnStrategy;
-      const result = await spawnPiSession(session.cwd, {
-        sessionFile: session.sessionFile,
-        mode: "resume",
-        strategy,
-      });
-      if (result.success) {
-        armSpawnWatchdog(session.cwd, strategy, result);
-        if (result.process && result.pid) {
-          browserGateway.headlessPidRegistry.register(
-            result.pid,
-            session.cwd,
-            result.process,
-            result.spawnToken,
-            keeperOptsFromSpawnResult(result),
-          );
-        }
-        if (result.dashboardSpawned) {
-          pendingDashboardSpawns.set(session.cwd, (pendingDashboardSpawns.get(session.cwd) ?? 0) + 1);
-        }
-      }
-      return result;
-    },
+    resumeSession: createResearchSessionResumer({
+      sessionManager,
+      pendingResumeIntents,
+      spawn: spawnPiSession,
+      spawnStrategy: () => loadConfig().spawnStrategy,
+      registrationTimeoutMs: () => loadConfig().spawnRegisterTimeoutMs,
+      isProcessGone: isResearchSessionProcessGone,
+      findLiveSessionBySessionFile: file => piGateway.findLiveSessionBySessionFile(file),
+      onSpawnResult: trackResearchSpawn,
+    }),
     spawnStrategy: () => loadConfig().spawnStrategy,
     isResolverActive: identityEnforced,
-    onSpawnResult: (cwd, result) => {
-      if (!result.success) return;
-      armSpawnWatchdog(cwd, loadConfig().spawnStrategy, result);
-      if (result.process && result.pid) {
-        browserGateway.headlessPidRegistry.register(result.pid, cwd, result.process, result.spawnToken, keeperOptsFromSpawnResult(result));
-      }
-      if (result.dashboardSpawned) pendingDashboardSpawns.set(cwd, (pendingDashboardSpawns.get(cwd) ?? 0) + 1);
-    },
+    onSpawnResult: trackResearchSpawn,
   });
   resWorkflowParticipants.setParticipationGuard(researchCollaboration.assertParticipationAllowed);
   // Settings → Access review surface + the one endpoint that can create a

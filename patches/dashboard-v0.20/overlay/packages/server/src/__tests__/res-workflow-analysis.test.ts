@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { ResWorkflowSource } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import { ADOPTION_SYSTEM_PROMPT, analyzeSnapshot, validateProposal } from "../res-workflow/analysis.js";
@@ -32,6 +33,17 @@ describe("res-workflow no-tools analysis contract", () => {
     const f = fixture([{ type: "toolcall_start", toolCall: { name: "bash", arguments: { command: "forbidden" } } }]);
     await expect(analyzeSnapshot(f.model, "materials", new AbortController().signal)).rejects.toThrow(/failed/);
     expect(f.stream.mock.calls[0][1]).toMatchObject({ tools: [] });
+  });
+
+  it("uses a prompt-derived session ID unless the caller supplies one", async () => {
+    const f = fixture([{ type: "text_delta", delta: "{}" }, { type: "done" }]);
+    const prompt = "finite materials", signal = new AbortController().signal;
+    const fallback = `res-workflow-snapshot-${createHash("sha256").update(prompt).digest("hex").slice(0, 24)}`;
+    for (const sessionId of [undefined, "  ", " adoption-123 "]) {
+      await analyzeSnapshot(f.model, prompt, signal, undefined, sessionId);
+      expect(f.stream).toHaveBeenLastCalledWith(f.model.model, expect.anything(),
+        expect.objectContaining({ sessionId: sessionId?.trim() || fallback }));
+    }
   });
 
   it("a context overflow, cancelled request, or changed auth endpoint sends no model request", async () => {

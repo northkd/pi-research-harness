@@ -34,6 +34,14 @@ function fixture(module, { history = 0, active = 0, otherActive = 0, completed =
     spawns: () => spawns };
 }
 
+test('a managed project has its own Multi-Agent pool when another root has eight runnable workers', async () => {
+  const getSchedulingPolicy = () => ({ mainSessionId: 'parent', maxMultiAgents: 1, maxSubagents: 4 });
+  const free = fixture(mirror, { otherActive: 8, getSchedulingPolicy });
+  assert.equal((await free.run()).status, 'spawned');
+  const full = fixture(mirror, { active: 1, otherActive: 8, getSchedulingPolicy });
+  await assert.rejects(full.run(), { code: 'research-session-concurrency-limit' });
+});
+
 for (const [name, module] of [['active-mirror', mirror], ['installed-copy', installed]]) {
   test(`${name}: no cumulative historical limit is exported by default`, () => {
     assert.equal(Object.hasOwn(module.RESEARCH_SESSION_LIMITS, 'maxDescendants'), false);

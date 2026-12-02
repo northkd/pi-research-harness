@@ -27,6 +27,7 @@ export interface AdoptionDraftCandidate {
   readRanges: { sourceId: string; totalBytes: number; ranges: { offsetBytes: number; endOffsetBytes: number }[] }[];
 }
 export interface ReadonlyAdoptionAgentDeps {
+  sessionId?: string;
   resolved: ResolvedAnalysisModel & { agentFactory: AnalysisAgentFactory };
   snapshot: InventoryResult;
   signal: AbortSignal;
@@ -63,6 +64,7 @@ export async function runReadonlyAdoptionAgent(deps: ReadonlyAdoptionAgentDeps) 
   if (!plain(resolved.model) || resolved.model.provider !== resolved.provider || resolved.model.id !== resolved.id || resolved.provider.startsWith("@") || resolved.id.startsWith("@")) fail("analysis-agent-physical-model-required");
   if (!Array.isArray(deps.snapshot.sources) || deps.snapshot.sources.length > 256) fail("material-snapshot-invalid");
   const snapshotFingerprint = createHash("sha256").update(JSON.stringify(deps.snapshot)).digest("hex");
+  const sessionId = deps.sessionId?.trim() || `res-workflow-adopt-${snapshotFingerprint.slice(0, 24)}`;
   const sources = deps.snapshot.sources.map((source, index) => Object.freeze({ ...source, citationRef: `R${String(index + 1).padStart(3, "0")}` }));
   const content = Object.freeze({ ...deps.snapshot.content });
   const snapshotPartial = deps.snapshot.partial === true;
@@ -197,7 +199,7 @@ export async function runReadonlyAdoptionAgent(deps: ReadonlyAdoptionAgentDeps) 
         progress.requests++;
         const requestMs = Math.max(1, Math.min(limits.requestMs, deadline - Date.now()));
         requestTimer = setTimeout(() => stop("analysis-agent-request-timeout-result-unknown"), requestMs);
-        upstream = sender(model, context, { signal, maxTokens, temperature: 0, maxRetries: 0, timeoutMs: requestMs } as any);
+        upstream = sender(model, context, { signal, sessionId, maxTokens, temperature: 0, maxRetries: 0, timeoutMs: requestMs } as any);
         iterator = upstream[Symbol.asyncIterator]();
         if (!iterator) fail("analysis-agent-result-unknown");
         await notify("waiting-model");

@@ -11,6 +11,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { getDashboardConfigDir } from "@blackbelt-technology/pi-dashboard-shared/dashboard-paths.js";
+import { readSessionMeta } from "@blackbelt-technology/pi-dashboard-shared/session-meta.js";
 import type { ResearchSessionProvenance } from "@blackbelt-technology/pi-dashboard-shared/research-session.js";
 import { LOCAL_OPERATOR, isLocalOperator, sessionPrincipalOf } from "../identity/session-access.js";
 import { resolveInstalledResearchLoopRoot, type ResWorkflowAccess } from "../res-workflow/adoption-service.js";
@@ -19,8 +20,11 @@ import type { ResWorkflowIdentity } from "../res-workflow/access.js";
 import type { PendingPluginRefRegistry } from "../pending/pending-plugin-ref-registry.js";
 import type { PendingPrincipalOwnerRegistry } from "../pending/pending-principal-owner-registry.js";
 import type { SessionManager } from "../session/memory-session-manager.js";
-import type { SpawnResult } from "../spawn-process/process-manager.js";
+import type { SessionOptions, SpawnResult } from "../spawn-process/process-manager.js";
+import type { PendingResumeIntentRegistry } from "../pending/pending-resume-intent-registry.js";
+import { sessionFromMeta } from "../session/session-scanner.js";
 import type { SpawnStrategy } from "@blackbelt-technology/pi-dashboard-shared/config.js";
+import { clampSpawnRegisterTimeoutMs } from "@blackbelt-technology/pi-dashboard-shared/config.js";
 import type { NetworkGuard } from "./route-deps.js";
 import { hasLocalCredential } from "../auth/local-credential.js";
 import { isGenuinelyLocal } from "../auth/localhost-guard.js";
@@ -37,6 +41,98 @@ export interface ResearchSessionInitialPromptRegistry {
   remove?(cwd: string, spawnToken?: string): boolean | void;
 }
 
+/** Resume the exact worker identity, including workers already moved to history. */
+export function createResearchSessionResumer(deps: {
+  sessionManager: Pick<SessionManager, "get" | "restore" | "update">;
+  pendingResumeIntents: Pick<PendingResumeIntentRegistry, "record" | "consume">;
+  spawn(cwd: string, options: SessionOptions): Promise<SpawnResult>;
+  spawnStrategy(): SpawnStrategy;
+  registrationTimeoutMs(): number;
+  isProcessGone(sessionId: string): boolean;
+  findLiveSessionBySessionFile(sessionFile: string): string | undefined;
+  onSpawnResult(cwd: string, result: SpawnResult, strategy: SpawnStrategy, registrationTimeoutMs: number): void;
+}): NonNullable<ResearchSessionRouteDeps["resumeSession"]> {
+  const pendingAttempts = new Map<string, object>();
+  return async (session, options) => {
+    if (!session?.cwd || !session.sessionFile || !fs.existsSync(session.sessionFile)) {
+      console.info(`[res-workflow] reopen rejected session=${session?.id ?? "unknown"} reason=session-file-unavailable`);
+      return { success: false, message: "session file unavailable for resume" };
+    }
+    if (!deps.isProcessGone(session.id)) {
+      console.info(`[res-workflow] reopen guarded session=${session.id} reason=already-active`);
+      return { success: false, code: "SPAWN_ERRNO", message: "Session is still running" };
+    }
+    const liveHolder = deps.findLiveSessionBySessionFile(session.sessionFile);
+    if (liveHolder && liveHolder !== session.id) {
+      console.info(`[res-workflow] reopen guarded session=${session.id} reason=session-file-already-live`);
+      return { success: false, code: "SPAWN_ERRNO", message: "Session file already has a live worker" };
+    }
+    if (deps.sessionManager.get(session.id)?.resuming) {
+      console.info(`[res-workflow] reopen guarded session=${session.id} reason=already-resuming`);
+      return { success: false, code: "SPAWN_ERRNO", message: "Session is already being resumed" };
+    }
+    if (!deps.sessionManager.get(session.id)) {
+      // register() preserves resident pluginRefs. Hydrate an archived worker
+      // before register() and its full sidecar save can erase the original bag.
+      const meta = readSessionMeta(session.sessionFile) ?? { cwd: session.cwd, status: "ended" as const };
+      deps.sessionManager.restore({ ...sessionFromMeta(session.id, session.sessionFile,
+        path.dirname(session.sessionFile), meta, fs.statSync(session.sessionFile).mtimeMs), status: "ended" });
+    }
+    deps.sessionManager.update(session.id, { status: "ended", resuming: true });
+    deps.pendingResumeIntents.record(session.id, "front");
+    const attempt = {};
+    pendingAttempts.set(session.id, attempt);
+    let launched = false;
+    try {
+      const strategy = deps.spawnStrategy();
+      const registrationTimeoutMs = clampSpawnRegisterTimeoutMs(deps.registrationTimeoutMs());
+      console.info(`[res-workflow] reopen launch session=${session.id} strategy=${strategy}`);
+      const result = await deps.spawn(session.cwd, {
+        sessionFile: session.sessionFile, mode: "continue", strategy,
+        ...(options?.spawnToken ? { spawnToken: options.spawnToken } : {}),
+      });
+      launched = result.success;
+      console.info(`[res-workflow] reopen ${launched ? "accepted" : "rejected"} session=${session.id} strategy=${strategy} pid=${result.pid ?? "none"} code=${result.code ?? "none"}`);
+      if (launched) {
+        try { deps.onSpawnResult(session.cwd, result, strategy, registrationTimeoutMs); }
+        catch {
+          // A launched process still owns the transcript if tracking fails.
+          // Keep dispatch awaiting its registration instead of rolling back.
+          console.warn(`[res-workflow] reopen tracking-error session=${session.id}`);
+        }
+        const pendingSession = deps.sessionManager.get(session.id);
+        const clearPending = () => {
+          if (pendingAttempts.get(session.id) !== attempt) return;
+          pendingAttempts.delete(session.id);
+          // Registration replaces this object. An old process exit must not
+          // clear a later session's placement or resume state.
+          if (deps.sessionManager.get(session.id) === pendingSession && pendingSession?.resuming) {
+            deps.pendingResumeIntents.consume(session.id);
+            deps.sessionManager.update(session.id, { resuming: false });
+          }
+        };
+        // The watchdog also covers tmux launches with no ChildProcess handle.
+        const timer = setTimeout(clearPending, registrationTimeoutMs);
+        timer.unref?.();
+        result.process?.once("exit", () => {
+          clearTimeout(timer);
+          clearPending();
+        });
+      }
+      return result;
+    } catch (error) {
+      console.info(`[res-workflow] reopen launch-error session=${session.id}`);
+      throw error;
+    } finally {
+      if (!launched) {
+        pendingAttempts.delete(session.id);
+        deps.pendingResumeIntents.consume(session.id);
+        deps.sessionManager.update(session.id, { resuming: false });
+      }
+    }
+  };
+}
+
 export interface ResearchSessionRouteDeps {
   networkGuard: NetworkGuard;
   sessionManager: Pick<SessionManager, "get" | "listAll">;
@@ -51,6 +147,7 @@ export interface ResearchSessionRouteDeps {
   initialPrompts: ResearchSessionInitialPromptRegistry;
   spawn(cwd: string, options: { spawnToken: string; strategy?: SpawnStrategy }): Promise<SpawnResult>;
   resumeSession?(session: { id: string; cwd: string; sessionFile?: string }, options?: { spawnToken?: string }): Promise<SpawnResult>;
+  isSessionProcessGone?(sessionId: string): boolean;
   spawnStrategy?(): SpawnStrategy;
   /** Called after a launch so the host can arm its watchdog/pid registry. */
   onSpawnResult?(cwd: string, result: SpawnResult): void;
@@ -154,6 +251,7 @@ export function registerResWorkflowResearchSessionRoutes(fastify: FastifyInstanc
     initialPrompts: deps.initialPrompts,
     spawn: deps.spawn,
     resumeSession: deps.resumeSession,
+    isSessionProcessGone: deps.isSessionProcessGone,
     spawnStrategy: deps.spawnStrategy,
     onSpawnResult: deps.onSpawnResult,
     beforeLaunch: verifyLaunch,

@@ -47,6 +47,7 @@ export interface FullHistoryReviewTerminalCandidate {
   originalRawHash?: string;
 }
 export interface FullHistoryReviewRunnerDeps {
+  sessionId?: string;
   plan: FullHistoryReviewExecutionPlan;
   resolved: ResolvedAnalysisModel & { agentFactory: AnalysisAgentFactory };
   signal: AbortSignal;
@@ -105,6 +106,7 @@ export async function runFullHistoryReview(deps: FullHistoryReviewRunnerDeps): P
   const modelIdentity = (value: ResolvedAnalysisModel) => JSON.stringify([value.provider, value.id, value.fingerprint, value.contextWindow, value.maxTokens, value.baseUrl, value.model]);
   const pinned = modelIdentity(resolved);
   const requestModel = fullHistoryReviewRequestModel(resolved.model);
+  const sessionId = deps.sessionId?.trim() || `res-workflow-review-${plan.planId}`;
   let requestNumber = 0, failure: string | undefined, agent: ReturnType<AnalysisAgentFactory["createAgent"]> | undefined;
   const stop = (code: string) => { failure ??= code; own.abort(); agent?.abort(); };
   const overallTimer = setTimeout(() => stop(requestNumber ? "analysis-full-timeout-result-unknown" : "analysis-full-timeout"), Math.min(deps.timeoutMs ?? limits.overallMs, limits.overallMs));
@@ -202,7 +204,7 @@ export async function runFullHistoryReview(deps: FullHistoryReviewRunnerDeps): P
               await bounded(deps.onBeforeSend({ nodeId: node.id, request: requestNumber + 1, requestBytes, fingerprint: plan.model.fingerprint, inputHash }));
               await boundary(); requestNumber++; sent = true;
               // Managed SDK represents "off" as undefined; unsupported provider thinking stays bounded below.
-              const stream = resolved.runtime.streamSimple(requestModel, normalized, { signal, maxTokens, temperature: 0, reasoning: undefined, maxRetries: 0, timeoutMs: limits.requestMs } as any);
+              const stream = resolved.runtime.streamSimple(requestModel, normalized, { signal, sessionId, maxTokens, temperature: 0, reasoning: undefined, maxRetries: 0, timeoutMs: limits.requestMs } as any);
               iterator = stream[Symbol.asyncIterator]();
               while (true) {
                 const event = await bounded(Promise.resolve(iterator.next()));

@@ -7,8 +7,24 @@ import { ResearchSessionError, RESEARCH_SESSION_LIMITS, RESEARCH_SESSION_STAGES,
 
 export const RESEARCH_DISPATCH_LIMITS = Object.freeze({ maxTasks: 64, maxConcurrency: 64, maxPlans: 512, maxPlanBytes: 2 * 1024 * 1024, registrationGraceMs: 120_000, receiptRetryMs: 30_000 });
 const TERMINAL = new Set(['completed', 'failed', 'blocked']);
+const CANCELLED = 'research-dispatch-cancelled';
+const completedOrCancelled = task => task.status === 'completed' || (task.status === 'blocked' && task.error === CANCELLED);
+function isCancelledPlan(plan) {
+  return plan.status === 'blocked' && plan.error === CANCELLED && plan.tasks.every(completedOrCancelled);
+}
 const ACTIVE = new Set(['launching', 'running', 'recovery-required']);
 const TRANSIENT_ADMISSION = new Set(['research-session-concurrency-limit', 'research-session-capacity-limit', 'research-session-resident-limit', 'research-session-memory-limit', 'research-session-resource-budget-unavailable']);
+function waitForAdmission(task, code) {
+  task.status = 'queued';
+  delete task.launchedAt;
+  if (code === 'research-session-concurrency-limit' || code === 'research-session-capacity-limit') {
+    task.waitingReason = 'capacity';
+    delete task.error;
+  } else {
+    task.waitingReason = code;
+    task.error = code;
+  }
+}
 const ENDED = new Set(['ended', 'closed', 'archived']);
 /** Shared mailbox/roster state. Terminal task or session state takes precedence. */
 export function researchDispatchPeerState(task, session) {
@@ -120,7 +136,9 @@ export function createResearchDispatchService(deps) {
     }), createdAt: plan.createdAt, updatedAt: plan.updatedAt });
   const matchesTask = (plan, task, child) => {
     const p = researchProvenanceOf(child);
-    return p && (p.spawnToken === task.spawnToken || p.requestId === task.requestId) && p.parentSessionId === plan.parentSessionId && p.adoptionId === plan.adoptionId && p.charterHash === plan.charterHash && p.workflowCwd === plan.cwd && (!plan.tenureId || p.tenureId === plan.tenureId || plan.importedLegacy === true && !p.tenureId);
+    return p && (!task.sessionId || child.id === task.sessionId)
+      && ((task.spawnToken && p.spawnToken === task.spawnToken) || (task.requestId && p.requestId === task.requestId))
+      && p.parentSessionId === plan.parentSessionId && p.adoptionId === plan.adoptionId && p.charterHash === plan.charterHash && p.workflowCwd === plan.cwd && (!plan.tenureId || p.tenureId === plan.tenureId || plan.importedLegacy === true && !p.tenureId);
   };
   const childFor = (plan, task) => sessions().find(child => child.nativeRegistrationConfirmed !== false && matchesTask(plan, task, child));
 
@@ -197,7 +215,11 @@ export function createResearchDispatchService(deps) {
       if (operation) Promise.resolve().then(operation).catch(() => {});
     }
   }
-  const terminalize = (task, status, error) => { task.status = status; task.error = error; task.finishedAt = now().toISOString(); };
+  const terminalize = (task, status, error) => {
+    task.status = status; task.error = error; task.finishedAt = now().toISOString();
+    delete task.reopenResuming;
+    delete task.pendingReopenPrompt;
+  };
   function acknowledge(plan, promptId) {
     const copy = clone(plan), at = now().toISOString();
     let changed = false;
@@ -362,8 +384,8 @@ export function createResearchDispatchService(deps) {
     for (const plan of plans.values()) for (const task of plan.tasks ?? []) if (task.reportedAt || task.error === 'research-dispatch-worker-ended-without-report') await releaseReservation(task.spawnToken);
     await discoverAssignments();
     if (disposed) return;
-    // Drain deeper work first; waiting coordinators use resident capacity, not
-    // runnable-worker slots. This prevents a tree of coordinators starving leaves.
+    // Give nested queues the first chance at a released slot or the single
+    // runnable leaf allowed when every occupied slot is waiting on children.
     const ordered = [...plans.values()].filter(row => row.kind === 'plan').sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0));
     for (const saved of ordered) {
       if (disposed) return;
@@ -413,6 +435,9 @@ export function createResearchDispatchService(deps) {
           if (!ACTIVE.has(task.status)) continue;
           const child = childFor(plan, task);
           const pendingRegistration = sessions().find(row => row.nativeRegistrationConfirmed === false && matchesTask(plan, task, row));
+          const awaitingResume = task.reopenResuming && (!child || ENDED.has(child.status)
+            || child.resuming || deps.isSessionProcessGone?.(child.id));
+          if (awaitingResume && now().getTime() - Date.parse(task.reopenedAt) < graceMs) continue;
           if (child) {
             if (isRecoveringSession(child)) {
               if (now().getTime() - startedAt >= graceMs) { task.status = 'recovery-required'; task.error = 'research-dispatch-worker-recovery-required'; }
@@ -420,24 +445,17 @@ export function createResearchDispatchService(deps) {
             }
             task.spawnToken = researchProvenanceOf(child).spawnToken; task.sessionId = child.id;
             task.registeredAt ??= now().toISOString();
-            if (ENDED.has(child.status)) {
-              const resumingRecently = task.reopenResuming === true && task.reopenedAt
-                && (now().getTime() - Date.parse(task.reopenedAt) < graceMs);
-              if (!resumingRecently) {
-                delete task.reopenResuming;
-                terminalize(task, 'failed', 'research-dispatch-worker-ended-without-report');
-                release.push(task.spawnToken);
-              }
+            if (ENDED.has(child.status) || awaitingResume) {
+              terminalize(task, 'failed', 'research-dispatch-worker-ended-without-report');
+              release.push(task.spawnToken);
             } else {
               task.status = 'running';
               task.lastSeenAt = now().toISOString();
               delete task.error;
               delete task.reopenResuming;
-              if (task.pendingReopenPrompt && deps.notifyParent) {
-                const { promptId, text } = task.pendingReopenPrompt;
-                if (await deps.notifyParent(child.id, text, promptId)) {
-                  delete task.pendingReopenPrompt;
-                }
+              const prompt = task.pendingReopenPrompt;
+              if (prompt && (!prompt.sentAt || now().getTime() - Date.parse(prompt.sentAt) >= RESEARCH_DISPATCH_LIMITS.receiptRetryMs)) {
+                if (await deps.notifyParent?.(child.id, prompt.text, prompt.promptId)) prompt.sentAt = now().toISOString();
               }
             }
           } else if (pendingRegistration) {
@@ -484,11 +502,13 @@ export function createResearchDispatchService(deps) {
           // A preflight denial proves no process has been attempted. Settle it
           // before creating a durable launch reservation, including foreign
           // typed permission errors from the host adapter.
-          try { await deps.beforeLaunch?.({ parent, verified, planId: plan.id }); }
-          catch (error) {
+          try {
+            if (policy) deps.checkSchedulingCapacity?.({ parent, verified, policy });
+            await deps.beforeLaunch?.({ parent, verified, planId: plan.id });
+          } catch (error) {
             if (disposed) return;
             const code = typeof error?.code === 'string' && /^[a-z0-9-]{1,100}$/.test(error.code) ? error.code : 'research-dispatch-preflight-blocked';
-            if (TRANSIENT_ADMISSION.has(code)) { task.waitingReason = code; task.error = code; }
+            if (TRANSIENT_ADMISSION.has(code)) waitForAdmission(task, code);
             else terminalize(task, 'blocked', code);
             persist(plan); continue;
           }
@@ -507,16 +527,17 @@ export function createResearchDispatchService(deps) {
             delete task.error;
           } catch (error) {
             const code = error?.code ?? 'research-dispatch-launch-outcome-unknown';
-            if (TRANSIENT_ADMISSION.has(code)) { task.status = 'queued'; task.waitingReason = code; delete task.launchedAt; }
+            if (TRANSIENT_ADMISSION.has(code)) waitForAdmission(task, code);
             else if (code === 'research-session-spawn-failed') terminalize(task, 'failed', code);
-            else if (code.includes('unknown') || code === 'research-session-spawn-in-progress' || !(error instanceof ResearchSessionError)) task.status = 'recovery-required';
-            else terminalize(task, 'blocked', code);
-            task.error = code;
+            else if (code.includes('unknown') || code === 'research-session-spawn-in-progress' || !(error instanceof ResearchSessionError)) {
+              task.status = 'recovery-required'; task.error = code;
+            } else terminalize(task, 'blocked', code);
           }
           persist(plan);
         }
         if (plan.tasks.every(task => TERMINAL.has(task.status))) {
           plan.status = plan.tasks.every(task => task.status === 'completed') ? 'completed' : plan.tasks.some(task => task.status === 'failed') ? 'failed' : 'blocked';
+          if (plan.status === 'blocked' && plan.tasks.every(completedOrCancelled)) plan.error = CANCELLED;
           plan.finishedAt = now().toISOString();
         }
         persist(plan);
@@ -539,7 +560,9 @@ export function createResearchDispatchService(deps) {
           const promptId = 'research-dispatch-receipt-' + plan.id;
           plan.notificationId = promptId;
           persist(plan);
-          const message = plan.status === 'completed'
+          const message = isCancelledPlan(plan)
+            ? `[research_dispatch receipt ${promptId}] Plan ${plan.id} was explicitly cancelled. Completed task results remain available in research_dispatch status.`
+            : plan.status === 'completed'
             ? `[research_dispatch receipt ${promptId}] Plan ${plan.id} is ${plan.status}. Call research_dispatch status for the durable task summaries, evidence and errors, then aggregate the findings or report the blocked/failed outcome. Do not repeat completed work.`
             : `[research_dispatch receipt ${promptId}] Plan ${plan.id} is ${plan.status} with unresolved blocked/failed tasks. Call research_dispatch status to inspect the exact blocker causes. Do NOT unilaterally abandon unfinished user goals or stop in prose: resolve recoverable resource/coordination blockers within scope, or call ask_user for missing permissions/decisions before concluding.`;
           // Socket transmission is not delivery. Only the owning bridge's
@@ -551,15 +574,15 @@ export function createResearchDispatchService(deps) {
   }
 
   function findHistoricalSession(plan, task) {
-    const storedSessionId = ID.test(task.sessionId ?? '') ? task.sessionId : null;
-    const live = childFor(plan, task) ?? (storedSessionId ? deps.getSession(storedSessionId) : null);
-    if (live && !ENDED.has(live.status)) return { session: live, live: true };
-    const fromHistory = (deps.history?.() ?? []).find(row =>
-      (storedSessionId && row.id === storedSessionId) || matchesTask(plan, task, row),
-    );
-    const candidate = fromHistory ?? live ?? null;
-    if (candidate && matchesTask(plan, task, candidate)) return { session: candidate, live: !ENDED.has(candidate.status) };
-    return { session: null, live: false };
+    const resident = childFor(plan, task);
+    if (resident && !Number.isFinite(resident.archivedAt)) {
+      if (!ENDED.has(resident.status) && !deps.isSessionProcessGone?.(resident.id)) return { session: resident, live: true };
+      if (resident.sessionFile) return { session: { ...resident, status: 'ended' }, live: false };
+    }
+    // Dashboard archive summaries carry archivedAt and provenance, but no status.
+    // History identifies the transcript. Only current registration proves liveness.
+    const archived = deps.history?.().find(row => row.sessionFile && matchesTask(plan, task, row));
+    return { session: archived && { ...archived, status: 'ended' }, live: false };
   }
 
   async function reopenOneTask(plan, task, { verified, reason, fromCommunication = false }) {
@@ -583,6 +606,7 @@ export function createResearchDispatchService(deps) {
     delete task.notificationSentAt;
     delete task.notifiedAt;
     delete task.waitingReason;
+    delete task.pendingReopenPrompt;
     delete task.summary;
     delete task.evidence;
     if (priorToken) settledReservations.delete(priorToken);
@@ -613,19 +637,13 @@ export function createResearchDispatchService(deps) {
         task.pendingReopenPrompt = { promptId: reopenPromptId, text: reopenText };
       }
       persist(plan);
-      if (task.pendingReopenPrompt && deps.notifyParent) {
-        if (await deps.notifyParent(session.id, task.pendingReopenPrompt.text, task.pendingReopenPrompt.promptId)) {
-          delete task.pendingReopenPrompt;
-          persist(plan);
-        }
-      }
       return;
     }
 
     if (session && !live && session.sessionFile && deps.resumeSession) {
       await deps.beforeLaunch?.({ parent: verified.parent, verified, planId: plan.id });
       if (priorToken) await deps.activateSession?.(priorToken, { allowExited: true, session });
-      if (priorToken) deps.clearTerminalReport?.(priorToken, reopenPromptId);
+      const previousPlan = plans.get(plan.id);
       task.status = 'launching';
       task.sessionId = session.id;
       task.launchedAt = now().toISOString();
@@ -636,10 +654,15 @@ export function createResearchDispatchService(deps) {
         task.pendingReopenPrompt = { promptId: reopenPromptId, text: reopenText };
       }
       persist(plan);
-      const resumed = await deps.resumeSession(session, { spawnToken: priorToken });
-      if (!resumed || resumed.success === false) {
+      try {
+        const resumed = await deps.resumeSession(session, { spawnToken: priorToken });
+        if (resumed?.success !== true) fail(502, 'research-dispatch-reopen-resume-failed');
+      } catch {
+        persist(clone(previousPlan));
+        await releaseReservation(priorToken);
         fail(502, 'research-dispatch-reopen-resume-failed');
       }
+      if (priorToken) deps.clearTerminalReport?.(priorToken, reopenPromptId);
       return;
     }
 
@@ -728,8 +751,8 @@ export function createResearchDispatchService(deps) {
       const found = [...plans.values()].find(plan => plan.kind === 'plan' && plan.parentSessionId === verified.parent.id && scopeMatches(plan, verified) && (plan.id === body.planId || plan.clientPlanId === body.planId));
       if (!found) fail(404, 'research-dispatch-plan-not-found');
       if (!TERMINAL.has(found.status)) {
-        const plan = clone(found); plan.status = 'blocked'; plan.error = 'research-dispatch-cancelled'; plan.cancelReason = body.reason;
-        blockPending(plan, 'research-dispatch-cancelled');
+        const plan = clone(found); plan.status = 'blocked'; plan.error = CANCELLED; plan.cancelReason = body.reason;
+        blockPending(plan, CANCELLED);
         plan.finishedAt = now().toISOString(); persist(plan);
       }
       // Cancellation settles the ledger, not proof of process termination.
@@ -740,9 +763,12 @@ export function createResearchDispatchService(deps) {
       const evidence = body.evidence ?? [];
       if (!Array.isArray(evidence) || evidence.length > 16 || evidence.some(file => !string(file, 1024) || path.isAbsolute(file) || file.split(/[\\/]/).includes('..'))) fail(400, 'research-dispatch-evidence-invalid');
       if (body.status === 'blocked' && deps.hasOpenParentRequest?.(verified.parent.id) === true) fail(409, 'research-dispatch-awaiting-parent-reply');
-      if (activeFor(verified.parent.id, verified).length) fail(409, 'research-dispatch-children-pending');
       const ownPlans = [...plans.values()].filter(plan => plan.kind === 'plan' && plan.parentSessionId === verified.parent.id && scopeMatches(plan, verified));
-      if (body.status === 'completed' && ownPlans.some(plan => plan.status !== 'completed')) fail(409, 'research-dispatch-child-failure-unresolved');
+      if (body.status === 'completed' && !ownPlans.every(plan =>
+        plan.status === 'completed' ? plan.tasks.every(completedOrCancelled) : isCancelledPlan(plan))) {
+        fail(409, 'research-dispatch-child-failure-unresolved');
+      }
+      if (ownPlans.some(plan => !TERMINAL.has(plan.status))) fail(409, 'research-dispatch-children-pending');
       const matches = [...plans.values()].flatMap(plan => plan.kind === 'plan' && scopeMatches(plan, verified) ? plan.tasks.filter(task => matchesTask(plan, task, verified.parent)).map(task => ({ plan, task })) : []);
       if (matches.length !== 1) fail(404, 'research-dispatch-assignment-not-found');
       const plan = clone(matches[0].plan), task = plan.tasks.find(row => row.id === matches[0].task.id), provenance = researchProvenanceOf(verified.parent);
@@ -751,6 +777,8 @@ export function createResearchDispatchService(deps) {
       } else {
         task.status = body.status; task.summary = body.summary; task.evidence = evidence; task.finishedAt = now().toISOString(); task.reportedAt = task.finishedAt; task.sessionId = verified.parent.id;
         task.spawnToken = provenance.spawnToken; delete task.error;
+        delete task.reopenResuming;
+        delete task.pendingReopenPrompt;
         persist(plan); // A receipt becomes authoritative before freeing capacity.
       }
       await releaseReservation(provenance.spawnToken); // Also retry a previously failed durable pool release.
@@ -853,6 +881,17 @@ export function createResearchDispatchService(deps) {
       for (const saved of plans.values()) if (saved.kind === 'plan' && ids.has(saved.parentSessionId) && (!tenureId || saved.tenureId === tenureId) && !TERMINAL.has(saved.status)) suspendPending(clone(saved), reason);
     }),
     acknowledgeReceipt: (sessionId, promptId) => serial(async () => {
+      if (promptId.startsWith('research-dispatch-reopen-')) {
+        for (const plan of plans.values()) {
+          const index = plan.tasks.findIndex(task => task.sessionId === sessionId && task.pendingReopenPrompt?.promptId === promptId);
+          if (index < 0) continue;
+          const copy = clone(plan);
+          delete copy.tasks[index].pendingReopenPrompt;
+          persist(copy);
+          break;
+        }
+        return;
+      }
       for (const plan of plans.values()) if (plan.parentSessionId === sessionId && plan.kind === 'plan') acknowledge(plan, promptId);
     }),
     isCompleted: token => [...plans.values()].some(plan => plan.kind === 'plan' && plan.tasks.some(task => task.spawnToken === token && (task.reportedAt || task.error === 'research-dispatch-worker-ended-without-report'))),
@@ -870,9 +909,10 @@ export function createResearchDispatchService(deps) {
       }
       return latest;
     },
-    isWaitingCoordinator: sessionId => activeFor(sessionId).length > 0,
+    isWaitingCoordinator: (sessionId, tenureId) => activeFor(sessionId, undefined, tenureId)
+      .some(plan => plan.tasks.some(task => !TERMINAL.has(task.status))),
     isRecoveringSession,
-    unregisteredReservations: () => [...plans.values()].flatMap(plan => plan.kind === 'plan' ? plan.tasks.filter(task => (ACTIVE.has(task.status) || task.processUnconfirmed) && !childFor(plan, task)).map(task => ({ requestId: task.requestId, spawnToken: task.spawnToken, parentSessionId: plan.parentSessionId, rootSessionId: plan.rootSessionId })) : []),
+    unregisteredReservations: () => [...plans.values()].flatMap(plan => plan.kind === 'plan' ? plan.tasks.filter(task => (ACTIVE.has(task.status) || task.processUnconfirmed) && !childFor(plan, task)).map(task => ({ requestId: task.requestId, spawnToken: task.spawnToken, parentSessionId: plan.parentSessionId, rootSessionId: plan.rootSessionId, tenureId: plan.tenureId })) : []),
     dispose: () => { disposed = true; },
   };
 }

@@ -118,6 +118,13 @@ function toneVisual(tone: PlanTaskStatusTone): { icon: string; iconClass: string
         badgeClass: "text-[var(--accent-green)]",
         short: "已完成",
       };
+    case "cancelled":
+      return {
+        icon: mdiClose,
+        iconClass: "text-[var(--text-tertiary)]",
+        badgeClass: "text-[var(--text-tertiary)]",
+        short: "已取消",
+      };
     case "blocked":
       return {
         icon: mdiAlertCircleOutline,
@@ -303,9 +310,9 @@ export function ResearchPlanTodoPanel({
 
   const { pending, queueFeedback, clearQueueFeedback } = controller;
   const incompleteEnded = summary.blocked + summary.failed;
-  const unfinishedCount = summary.total - summary.completed;
+  const unfinishedCount = summary.effectiveTotal - summary.completed;
   const incompletePercent =
-    summary.total > 0 ? Math.min(100 - summary.progressPercent, Math.round((incompleteEnded / summary.total) * 100)) : 0;
+    summary.effectiveTotal > 0 ? Math.min(100 - summary.progressPercent, Math.round((incompleteEnded / summary.effectiveTotal) * 100)) : 0;
   const isCurrentTenure = !plan.tenureId || plan.tenureId === snapshot.currentTenureId;
   const ownerTenure = snapshot.tenures.find(t => t.id === plan.tenureId)
     ?? snapshot.tenures.find(t => t.sessionIds.includes(plan.parentSessionId));
@@ -328,13 +335,13 @@ export function ResearchPlanTodoPanel({
   };
 
   const orderedTasks = plan.tasks.map(task => {
-    const meta = planTaskStatusMeta(task.status);
+    const meta = planTaskStatusMeta(task.status, task.error);
     const queueIndex = task.status === "queued" ? queuedIds.indexOf(task.id) : -1;
     return { task, meta, queueIndex };
   });
 
   const filteredTasks = orderedTasks.filter(({ meta }) => {
-    if (activeTab === "completed") return !meta.incomplete;
+    if (activeTab === "completed") return meta.tone === "completed";
     if (activeTab === "unfinished") return meta.incomplete;
     if (activeTab === "queued") return meta.tone === "queued";
     return true;
@@ -425,8 +432,9 @@ export function ResearchPlanTodoPanel({
           </h2>
           <div className="mt-1.5 flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
             <span className="font-mono font-medium text-[var(--text-primary)]">
-              {summary.completed}/{summary.total}
+              {summary.completed}/{summary.effectiveTotal}
             </span>
+            {summary.cancelled > 0 && <span className="shrink-0 text-[var(--text-tertiary)]">已取消 {summary.cancelled}</span>}
             <div className="flex h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--bg-tertiary)]">
               <div className="h-full bg-[var(--accent-green)] transition-all duration-300" style={{ width: `${summary.progressPercent}%` }} />
               {incompletePercent > 0 && (
@@ -436,7 +444,9 @@ export function ResearchPlanTodoPanel({
             <span className={incompleteEnded > 0 && summary.state === "ended" ? "shrink-0 font-medium text-[var(--accent-red)]" : "shrink-0 text-[var(--text-tertiary)]"}>
               {incompleteEnded > 0 && summary.state === "ended"
                 ? `${incompleteEnded} 项受阻`
-                : summary.completed === summary.total && summary.total > 0
+                : summary.isCancelled
+                ? "已取消"
+                : summary.completed === summary.effectiveTotal && summary.effectiveTotal > 0
                 ? "全部完成"
                 : triStateLabel(summary.state)}
             </span>
@@ -726,7 +736,7 @@ export function ResearchPlanTodoPanel({
                       {(task.error || task.summary) && (
                         <div>
                           <p className={`text-[10.5px] font-medium ${isIncompleteEnded ? "text-[var(--accent-red)]" : "text-[var(--text-tertiary)]"}`}>
-                            {task.error ? "阻断 / 报错" : "执行回执"}
+                            {meta.tone === "cancelled" ? "取消记录" : task.error ? "阻断 / 报错" : "执行回执"}
                           </p>
                           <p
                             className={`mt-0.5 whitespace-pre-wrap break-words leading-relaxed ${

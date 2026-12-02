@@ -141,10 +141,51 @@ export async function readResearchSchedulingPolicy(deps, parent, verified) {
   return policy;
 }
 
-export function researchParentConcurrency(parent, policy, fallback = RESEARCH_SESSION_LIMITS.maxPerParent) {
-  if (!policy) return fallback;
-  const isMain = policy.mainSessionId ? parent.id === policy.mainSessionId : !researchProvenanceOf(parent);
-  return isMain ? policy.maxMultiAgents : policy.maxSubagents;
+export function researchParentConcurrency(_parent, policy, requested = policy?.maxMultiAgents ?? RESEARCH_SESSION_LIMITS.maxPerParent) {
+  return Math.min(requested, policy?.maxMultiAgents ?? requested);
+}
+
+// Both session preflight and the final serialized reservation use this count.
+// A registered child replaces its launching reservation. Unconfirmed launches
+// remain runnable until registration or an explicit release.
+export function assertMultiAgentCapacity({ policy, parent, rootSessionId, rows, reservations = [], legacySessionIds = [],
+  pending = [], ownToken, isCompleted, isWaitingCoordinator, isRecoveringSession }) {
+  const mainId = policy.mainSessionId ?? rootSessionId;
+  const members = new Set(legacySessionIds);
+  function inTree(p, sessionId) {
+    const tenureId = p.tenureId ?? p.result?.tenureId;
+    if (tenureId) return tenureId === policy.tenureId;
+    if (members.has(sessionId)) return true;
+    return (!policy.tenureId || policy.importLegacy) && (p.rootSessionId ?? p.parentSessionId) === mainId;
+  }
+  const leases = new Map(reservations.filter(row => inTree(row)).map(row => [row.spawnToken, row]));
+  const occupied = new Map();
+  const requestKey = p => JSON.stringify([p.parentSessionId, p.requestId]);
+  const finished = (token, lease) => lease?.status === 'released' || (!lease?.reactivated && token && isCompleted?.(token));
+  for (const intent of [...pending, ...leases.values()]) {
+    if (!inTree(intent) || (ownToken && intent.spawnToken === ownToken)) continue;
+    const request = requestKey(intent);
+    if (intent.spawnToken) occupied.delete(request); // Dispatcher may only have its write-ahead request id.
+    if (!finished(intent.spawnToken, leases.get(intent.spawnToken))) occupied.set(intent.spawnToken ?? request, true);
+  }
+  // The inventory can contain both live and archived copies. The host lists
+  // live rows first, so they have the final say on a registered slot.
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i], p = researchProvenanceOf(row);
+    if (!p || row.id === mainId || p.workflowCwd !== parent.cwd || !inTree(p, row.id) || (ownToken && p.spawnToken === ownToken)) continue;
+    const lease = leases.get(p.spawnToken);
+    const ended = Number.isFinite(row.archivedAt) || ['ended', 'closed', 'archived'].includes(row.status);
+    const key = p.spawnToken ?? row.id;
+    occupied.delete(requestKey(p));
+    if ((ended && !isRecoveringSession?.(row) && !lease?.reactivated) || finished(p.spawnToken, lease)) {
+      occupied.delete(key);
+    } else {
+      occupied.set(key, ended || row.nativeRegistrationConfirmed === false || !isWaitingCoordinator?.(row.id, policy.tenureId));
+    }
+  }
+  if (occupied.size >= policy.maxMultiAgents && (parent.id === mainId || [...occupied.values()].some(Boolean))) {
+    fail(409, 'research-session-concurrency-limit');
+  }
 }
 
 export function validateResearchSessionRequest(body) {
@@ -305,7 +346,7 @@ export function createResearchSessionService(deps) {
   const requests = new Map(durableRequests.map(row => [row.key, row]));
   const inFlight = new Map(durableRequests.filter(row => row.phase !== 'released').map(row => [row.spawnToken, {
     parentSessionId: row.parentSessionId, requestId: row.requestId, rootSessionId: row.rootSessionId,
-    at: Date.parse(row.createdAt),
+    spawnToken: row.spawnToken, tenureId: row.tenureId ?? row.result?.tenureId, at: Date.parse(row.createdAt),
   }]));
   const released = new Set(durableRequests.filter(row => row.phase === 'released').map(row => row.spawnToken));
   // A restored worker must count while its previous completion receipt is
@@ -349,7 +390,6 @@ export function createResearchSessionService(deps) {
   async function checkAdmission({ parent, verified, policy, requestId, rootSessionId, ownToken, resuming = false }) {
     const livePolicy = await readResearchSchedulingPolicy(deps, parent, verified);
     if (policy?.tenureId && livePolicy?.tenureId !== policy.tenureId) fail(409, 'research-dispatch-tenure-changed');
-    const maxPerParent = researchParentConcurrency(parent, livePolicy, deps.maxPerParent ?? RESEARCH_SESSION_LIMITS.maxPerParent);
     const rows = sessions(), provenanceOf = researchProvenanceOf;
     const completed = token => !reactivated.has(token) && (released.has(token) || deps.isCompleted?.(token));
     for (const row of rows) {
@@ -367,17 +407,24 @@ export function createResearchSessionService(deps) {
       if (family.length + [...pending.values()].filter(row => row.rootSessionId === rootSessionId).length >= deps.maxDescendants) fail(409, 'research-session-budget-limit');
     }
     const resident = rows.filter(row => provenanceOf(row) && (!ownToken || provenanceOf(row).spawnToken !== ownToken) && (!['ended', 'closed', 'archived'].includes(row.status) || deps.isRecoveringSession?.(row)));
-    const active = resident.filter(row => !completed(provenanceOf(row).spawnToken));
-    const runnable = active.filter(row => !deps.isWaitingCoordinator?.(row.id));
-    const activeParent = active.filter(row => provenanceOf(row).parentSessionId === parent.id).length;
-    const pendingParent = [...pending.values()].filter(row => row.parentSessionId === parent.id).length;
-    if (activeParent + pendingParent >= maxPerParent) fail(409, 'research-session-concurrency-limit');
-    if (runnable.length + pending.size >= maxTotal) fail(409, 'research-session-capacity-limit');
+    if (livePolicy) {
+      const checkCapacity = deps.checkSchedulingCapacity ?? assertMultiAgentCapacity;
+      checkCapacity({ policy: livePolicy, parent, verified, rootSessionId, ownToken, rows, pending: pending.values(), isCompleted: completed,
+        isWaitingCoordinator: deps.isWaitingCoordinator, isRecoveringSession: deps.isRecoveringSession });
+    } else {
+      const active = resident.filter(row => !completed(provenanceOf(row).spawnToken));
+      const activeParent = active.filter(row => provenanceOf(row).parentSessionId === parent.id).length;
+      const pendingParent = [...pending.values()].filter(row => row.parentSessionId === parent.id).length;
+      if (activeParent + pendingParent >= (deps.maxPerParent ?? RESEARCH_SESSION_LIMITS.maxPerParent)) fail(409, 'research-session-concurrency-limit');
+      const runnable = active.filter(row => !deps.isWaitingCoordinator?.(row.id));
+      if (runnable.length + pending.size >= maxTotal) fail(409, 'research-session-capacity-limit');
+    }
     // Waiting coordinators remain resident processes. Count the restored
     // process exactly once rather than treating it as a second spawn.
     if (resident.length + pending.size >= (deps.maxResident ?? RESEARCH_SESSION_LIMITS.maxResident)) fail(409, 'research-session-resident-limit');
     const available = deps.availableMemory?.() ?? (typeof process.availableMemory === 'function' ? process.availableMemory() : freemem());
     if (!Number.isFinite(available) || available < (deps.minAvailableMemory ?? RESEARCH_SESSION_LIMITS.minAvailableMemory)) fail(409, 'research-session-memory-limit');
+    return [...pending.values()];
   }
 
   async function create(input) {
@@ -435,7 +482,7 @@ export function createResearchSessionService(deps) {
     // A bounded durable idempotency ledger is a storage guard, not an execution
     // budget. Never evict an acknowledged request merely to repeat its spawn.
     if (requests.size >= 16384) fail(503, "research-session-store-capacity");
-    inFlight.set(spawnToken, { parentSessionId: body.parentSessionId, requestId: body.requestId, rootSessionId, at: now().getTime() });
+    inFlight.set(spawnToken, { parentSessionId: body.parentSessionId, requestId: body.requestId, rootSessionId, tenureId: policy?.tenureId, spawnToken, at: now().getTime() });
     requests.set(requestKey, { fingerprint });
 
     let refFiled = false;
@@ -482,13 +529,13 @@ export function createResearchSessionService(deps) {
       // before the process boundary, not just on the next browser refresh.
       const fresh = await authorize({ ...input, sessionId: body.parentSessionId });
       if (fresh.cwd !== verified.cwd || fresh.ownerKey !== verified.ownerKey || fresh.adoptionId !== verified.adoptionId || fresh.charterHash !== verified.charterHash) fail(409, 'research-session-scope-changed');
-      await admission(spawnToken);
+      const pending = await admission(spawnToken);
       await deps.assertDispatchAllowed?.({ parent: fresh.parent, verified: fresh });
       // Persist the uncertainty boundary even for direct launches that have no
       // dispatcher plan. A crash after this write fails closed on replay.
       persistRequest(requestKey, { fingerprint, spawnToken, requestId: body.requestId,
-        parentSessionId: body.parentSessionId, rootSessionId, phase: 'launching', unknown: true, createdAt: now().toISOString() });
-      await deps.acquireSchedulingReservation?.({ parent: fresh.parent, verified: fresh, requestId: body.requestId, spawnToken, tenureId: policy?.tenureId });
+        parentSessionId: body.parentSessionId, rootSessionId, tenureId: policy?.tenureId, phase: 'launching', unknown: true, createdAt: now().toISOString() });
+      await deps.acquireSchedulingReservation?.({ parent: fresh.parent, verified: fresh, requestId: body.requestId, spawnToken, tenureId: policy?.tenureId, pending });
       schedulingReserved = true;
       await deps.assertDispatchAllowed?.({ parent: fresh.parent, verified: fresh });
       spawnAttempted = true;
@@ -556,15 +603,15 @@ export function createResearchSessionService(deps) {
     await deps.assertDispatchAllowed?.({ parent, verified });
     const policy = await readResearchSchedulingPolicy(deps, parent, verified);
     if (p.tenureId && policy?.tenureId !== p.tenureId) fail(409, 'research-dispatch-tenure-changed');
-    await checkAdmission({ parent, verified, policy, requestId: p.requestId, rootSessionId: p.rootSessionId, ownToken: spawnToken, resuming: true });
+    const pending = await checkAdmission({ parent, verified, policy, requestId: p.requestId, rootSessionId: p.rootSessionId, ownToken: spawnToken, resuming: true });
     // A trusted internal reactivation is distinct from a duplicate spawn. The
-    // shared native/session lease must be reacquired before any model wakeup.
-    await deps.acquireSchedulingReservation?.({ parent, verified, requestId: p.requestId, spawnToken, tenureId: policy?.tenureId, reactivation: true, allowExited });
+    // Multi-Agent slot must be reacquired before any model wakeup.
+    await deps.acquireSchedulingReservation?.({ parent, verified, requestId: p.requestId, spawnToken, tenureId: policy?.tenureId, pending, reactivation: true, allowExited });
     const key = [...requests].find(([, row]) => row.spawnToken === spawnToken)?.[0]
       ?? JSON.stringify([verified.ownerKey, parent.cwd, verified.adoptionId, verified.charterHash, parent.id, p.requestId, ...(policy?.tenureId ? [policy.tenureId] : [])]);
     const previous = requests.get(key);
     persistRequest(key, { ...previous, fingerprint: previous?.fingerprint ?? JSON.stringify([p.role, p.task, p.stage, p.tasks ?? null, ...(p.readOnly === true ? [true] : [])]),
-      spawnToken, requestId: p.requestId, parentSessionId: parent.id, rootSessionId: p.rootSessionId ?? parent.id,
+      spawnToken, requestId: p.requestId, parentSessionId: parent.id, rootSessionId: p.rootSessionId ?? parent.id, tenureId: policy?.tenureId,
       phase: isEnded ? 'launching' : 'registered', reactivated: true, unknown: false, createdAt: previous?.createdAt ?? now().toISOString(), result: compactSpawnReceipt(p, isEnded ? 'pending' : 'registered', child.id) });
     reactivated.add(spawnToken); released.delete(spawnToken); inFlight.delete(spawnToken);
   }
@@ -574,8 +621,8 @@ export function createResearchSessionService(deps) {
     activate: (spawnToken, options) => serialAdmission(() => activate(spawnToken, options)),
     authorize,
     release: async spawnToken => {
-      // Do not free either process pool until both durable ledgers acknowledge
-      // the terminal receipt. Failure stays conservative and can be retried.
+      // Record the terminal receipt in both durable ledgers before clearing
+      // the in-memory reservation. A failed write can be retried.
       for (const [key, row] of requests) if (row.spawnToken === spawnToken && row.key && row.phase !== 'released') persistRequest(key, { ...row, phase: 'released', reactivated: false });
       await deps.releaseSchedulingReservation?.(spawnToken);
       released.add(spawnToken); reactivated.delete(spawnToken); inFlight.delete(spawnToken);

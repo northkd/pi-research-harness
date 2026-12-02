@@ -47,7 +47,7 @@ export function createResearchServices(options: object): {
     isCompleted(token: string): boolean;
     isAssignmentNonActive?(token: string): boolean;
     completedAt?(token: string): number | null;
-    isWaitingCoordinator(sessionId: string): boolean;
+    isWaitingCoordinator(sessionId: string, tenureId?: string): boolean;
   };
   communication: {
     handle(input: ResearchServiceRequest): Promise<unknown>;

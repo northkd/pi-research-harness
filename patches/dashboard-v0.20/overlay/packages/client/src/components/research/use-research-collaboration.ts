@@ -35,6 +35,7 @@ export interface CollaborationPlan {
   rootSessionId?: string;
   revision?: number;
   status?: string;
+  error?: string;
   concurrency?: number;
   effectiveConcurrency?: number;
   suspendedReason?: string;

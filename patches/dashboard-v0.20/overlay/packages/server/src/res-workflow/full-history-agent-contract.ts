@@ -80,6 +80,7 @@ export interface FullHistoryAgentCheckpoint {
 }
 export interface FullHistoryAgentRunnerDeps {
   jobId: string;
+  sessionId?: string;
   workerEpoch: string;
   grant: ResWorkflowAgentGrant;
   plan: FullHistoryReviewExecutionPlan;

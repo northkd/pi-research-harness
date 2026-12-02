@@ -6,7 +6,7 @@ import { projectDispatchContext } from '../../../research-loop/src/dispatch-cont
 import { mergeDelegationEventRestrictions } from '../../../research-loop/src/delegation-policy.mjs';
 
 const scope = { cwd: '/synthetic/project', ownerKey: 'owner', adoptionId: 'adopt-' + 'a'.repeat(24), charterHash: 'sha256:' + 'b'.repeat(64) };
-function fixture() {
+function fixture(overrides = {}) {
   const rows = [{ id: 'lead', cwd: scope.cwd, status: 'idle' }], records = new Map(), notifications = [];
   let memory = true, launches = 0, transport = true;
   let milliseconds = Date.parse('2026-11-13T00:00:00Z');
@@ -23,6 +23,7 @@ function fixture() {
     },
     releaseSession() {}, notifyParent: async (...args) => { notifications.push(args); return transport; },
     now: () => new Date(milliseconds),
+    ...overrides,
   };
   let service = createResearchDispatchService(deps);
   return { rows, records, notifications, call: body => service.handle({ body }), tick: () => service.tick(),
@@ -32,6 +33,159 @@ function fixture() {
     memory: value => { memory = value; }, launches: () => launches };
 }
 const task = id => ({ id, role: 'research-worker', stage: '2-experiment', task: 'Synthetic assigned question ' + id });
+
+for (const previous of ['ended', 'archived', 'archived-transcript', 'stale-active']) {
+  test(`reopen waits for the original ${previous} worker to register before delivering its instruction`, async () => {
+    const history = [], resumes = [];
+    let processGone = false;
+    const f = fixture({
+      history: () => history,
+      isSessionProcessGone: () => processGone,
+      resumeSession: async (session, options) => { resumes.push([session.id, options.spawnToken]); return { success: true }; },
+    });
+    const lead = { sessionId: 'lead', planId: 'branch' };
+    await f.call({ ...lead, action: 'plan', tasks: [task('one')] });
+    const worker = f.rows[1];
+    await f.call({ sessionId: worker.id, action: 'report', status: 'blocked', summary: 'Waiting for input' });
+    worker.status = previous === 'stale-active' ? 'active' : 'ended';
+    processGone = true;
+    worker.sessionFile = '/synthetic/worker.jsonl';
+    if (previous.startsWith('archived')) {
+      const { status, researchSession, ...row } = worker;
+      history.push({ ...row, archivedAt: Date.now(), pluginRefs: { 'res-workflow': { researchSession } } });
+      if (previous === 'archived') f.rows.pop();
+      else delete worker.sessionFile;
+    }
+    const reopen = { ...lead, action: 'reopen', taskId: 'one', reason: 'Use the corrected input' };
+    const read = async () => (await f.call({ ...lead, action: 'status' })).plans[0].tasks[0];
+    const reopened = (await f.call(reopen)).plans[0].tasks[0];
+    assert.deepEqual(resumes, [[worker.id, 'token-1']]);
+    assert.equal(reopened.status, 'launching');
+    const promptId = reopened.pendingReopenPrompt.promptId;
+    f.advance();
+    await f.call(reopen);
+    assert.equal((await read()).reopenResuming, true);
+    assert.equal(resumes.length, 1);
+    assert.equal(f.notifications.some(([, , id]) => id === promptId), false);
+    if (previous === 'archived') f.rows.push(worker);
+    processGone = false;
+    worker.status = 'idle';
+    worker.nativeRegistrationConfirmed = false;
+    await f.tick();
+    assert.equal((await read()).reopenResuming, true);
+    assert.equal(f.notifications.some(([, , id]) => id === promptId), false);
+    worker.nativeRegistrationConfirmed = true;
+    f.transport(false);
+    await f.tick();
+    assert.equal((await read()).pendingReopenPrompt.promptId, promptId);
+    f.transport(true);
+    const running = await read();
+    assert.equal(running.status, 'running');
+    assert.equal(running.reopenResuming, undefined);
+    assert.equal(running.pendingReopenPrompt.promptId, promptId);
+    assert.ok(f.notifications.some(([to, body, id]) => to === worker.id && id === promptId && body.includes(reopen.reason)));
+    await f.ack('lead', promptId);
+    f.restart();
+    f.advance();
+    const sent = f.notifications.length;
+    await f.tick();
+    assert.deepEqual(f.notifications.slice(sent).map(([to, , id]) => [to, id]), [[worker.id, promptId]]);
+    await f.ack(worker.id, promptId);
+    assert.equal((await read()).pendingReopenPrompt, undefined);
+    await f.call({ sessionId: worker.id, action: 'report', status: 'completed', summary: 'Verified' });
+    assert.equal((await read()).status, 'completed');
+    assert.equal(f.launches(), 1);
+  });
+}
+
+for (const throws of [false, true]) {
+  test(`unsuccessful resume (${throws ? 'throw' : 'spawn rejection'}) restores the receipt and releases admission`, async () => {
+    let failResume = true;
+    const releases = [], cleared = [];
+    const f = fixture({
+      releaseSession: token => releases.push(token),
+      clearTerminalReport: token => cleared.push(token),
+      resumeSession: async () => {
+        if (throws && failResume) throw new Error('keeper unavailable');
+        return { success: !failResume };
+      },
+    });
+    const lead = { sessionId: 'lead', planId: 'branch' };
+    await f.call({ ...lead, action: 'plan', tasks: [task('one')] });
+    await f.call({ sessionId: 'worker-1', action: 'report', status: 'blocked', summary: 'Prior receipt' });
+    Object.assign(f.rows[1], { status: 'ended', sessionFile: '/synthetic/history.jsonl' });
+    const reopen = { ...lead, action: 'reopen', taskId: 'one', reason: 'Retry' };
+    await assert.rejects(f.call(reopen), { statusCode: 502, code: 'research-dispatch-reopen-resume-failed' });
+    const [plan] = (await f.call({ ...lead, action: 'status' })).plans;
+    assert.equal(plan.status, 'blocked');
+    assert.equal(plan.tasks[0].status, 'blocked');
+    assert.equal(plan.tasks[0].summary, 'Prior receipt');
+    assert.equal(plan.tasks[0].pendingReopenPrompt, undefined);
+    assert.deepEqual(releases, ['token-1', 'token-1']);
+    assert.deepEqual(cleared, []);
+    failResume = false;
+    assert.equal((await f.call(reopen)).plans[0].tasks[0].status, 'launching');
+    assert.deepEqual(cleared, ['token-1']);
+  });
+}
+
+for (const outcome of ['completed', 'failed', 'blocked']) {
+  test(`cancelling the remaining nested work preserves a child's ${outcome} outcome`, async () => {
+    const f = fixture();
+    await f.call({ sessionId: 'lead', action: 'plan', planId: 'root', tasks: [task('branch')] });
+    const branch = { sessionId: 'worker-1', planId: 'nested' };
+    await f.call({ ...branch, action: 'plan', tasks: [task('one'), task('two')], concurrency: 1 });
+    f.memory(false);
+    await f.call({ sessionId: 'worker-2', action: 'report', status: outcome, summary: 'First task result' });
+    const report = { sessionId: branch.sessionId, action: 'report', status: 'completed', summary: 'Finished locally' };
+    const unresolved = { statusCode: 409, code: 'research-dispatch-child-failure-unresolved' };
+    await assert.rejects(f.call(report), unresolved);
+    const [plan] = (await f.call({ ...branch, action: 'cancel', reason: 'Handle the rest locally' })).plans;
+    assert.equal(plan.tasks[0].status, outcome);
+    assert.equal(plan.tasks[1].error, 'research-dispatch-cancelled');
+    if (outcome === 'completed') assert.equal((await f.call(report)).assignment.status, 'completed');
+    else await assert.rejects(f.call(report), unresolved);
+  });
+}
+
+test('reopening one cancelled task preserves its cancelled siblings when the branch reports', async () => {
+  const f = fixture();
+  await f.call({ sessionId: 'lead', action: 'plan', planId: 'root', tasks: [task('branch')] });
+  const branch = { sessionId: 'worker-1', planId: 'nested' };
+  f.memory(false);
+  await f.call({ ...branch, action: 'plan', tasks: [task('one'), task('two')] });
+  await f.call({ ...branch, action: 'cancel', reason: 'Proceed locally' });
+  f.memory(true);
+  await f.call({ ...branch, action: 'reopen', taskId: 'one' });
+  await f.call({ sessionId: 'worker-2', action: 'report', status: 'completed', summary: 'Verified the source' });
+  const result = await f.call({ sessionId: branch.sessionId, action: 'report', status: 'completed', summary: 'Both sources checked' });
+  assert.equal(result.assignment.status, 'completed');
+  assert.equal(result.plans[0].error, 'research-dispatch-cancelled');
+  assert.equal(result.plans[0].tasks[0].status, 'completed');
+});
+
+test('a stale completed plan summary cannot hide a persisted failed task', async () => {
+  const f = fixture();
+  await f.call({ sessionId: 'lead', action: 'plan', planId: 'root', tasks: [task('branch')] });
+  await f.call({ sessionId: 'worker-1', action: 'plan', planId: 'nested', tasks: [task('one')] });
+  await f.call({ sessionId: 'worker-2', action: 'report', status: 'failed', summary: 'Invalid input' });
+  const nested = [...f.records.values()].find(plan => plan.clientPlanId === 'nested');
+  nested.status = 'completed';
+  f.restart();
+  await assert.rejects(f.call({ sessionId: 'worker-1', action: 'report', status: 'completed', summary: 'Branch complete' }),
+    { statusCode: 409, code: 'research-dispatch-child-failure-unresolved' });
+});
+for (const hook of ['beforeLaunch', 'createSession']) {
+  test(`global capacity refusal during ${hook} leaves a retryable queued task`, async () => {
+    const f = fixture({ [hook]() { throw new ResearchSessionError(409, 'research-session-capacity-limit'); } });
+    const result = await f.call({ sessionId: 'lead', action: 'plan', planId: 'at-capacity', tasks: [task('leaf')] });
+    const [leaf] = result.plans[0].tasks;
+    assert.equal(leaf.status, 'queued');
+    assert.equal(leaf.waitingReason, 'capacity');
+    assert.equal(leaf.error, undefined);
+    assert.equal(leaf.launchedAt, undefined);
+  });
+}
 test('one completed child signals its parent before the rest of the plan finishes', async () => {
   const f = fixture();
   await f.call({ sessionId: 'lead', action: 'plan', planId: 'early-result', tasks: [task('one'), task('two')], concurrency: 2 });

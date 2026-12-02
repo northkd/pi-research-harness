@@ -275,11 +275,13 @@ function DispatchQueueModal({
   const incompleteTasks = incompleteSourcePlans.flatMap(plan =>
     plan.tasks
       .filter(task => {
-        const tone = planTaskStatusMeta(task.status).tone;
+        const tone = planTaskStatusMeta(task.status, task.error).tone;
         return tone === "blocked" || tone === "failed";
       })
-      .map(task => ({ plan, task, meta: planTaskStatusMeta(task.status) })),
+      .map(task => ({ plan, task, meta: planTaskStatusMeta(task.status, task.error) })),
   );
+  const cancelledTasks = incompleteSourcePlans.flatMap(plan => plan.tasks)
+    .filter(task => planTaskStatusMeta(task.status, task.error).tone === "cancelled");
 
   // Group queued native subagents by parentSessionId so native-reorder operates per parent scope.
   const nativeGroups = new Map<string, CollaborationNativeQueueItem[]>();
@@ -317,6 +319,7 @@ function DispatchQueueModal({
               </h2>
               <p className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">
                 并发配额：Multi-Agent {snapshot.limits.maxMultiAgents} · Subagent {snapshot.limits.maxSubagents}
+                {cancelledTasks.length > 0 && <span className="ml-2 rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-1.5">已取消 {cancelledTasks.length}</span>}
                 {focusedPlan && onClearFocusPlan && (
                   <>
                     {" · "}
@@ -761,7 +764,7 @@ function Limits({ controller, snapshot }: { controller: Controller; snapshot: Co
       }}
     >
       <span className="text-[11px] font-medium text-[var(--text-secondary)] whitespace-nowrap">并发配额</span>
-      <label className="inline-flex items-center gap-1.5 text-xs whitespace-nowrap" title="单个主会话可同时开启的 Multi-Agent 数量">
+      <label className="inline-flex items-center gap-1.5 text-xs whitespace-nowrap" title="整棵协作树共享的 Multi-Agent 并发数，包括子会话及其各层后代">
         <span className="text-[var(--text-tertiary)]">Multi-Agent</span>
         <input
           className="research-quota-input"
@@ -785,7 +788,7 @@ function Limits({ controller, snapshot }: { controller: Controller; snapshot: Co
           }}
         />
       </label>
-      <label className="inline-flex items-center gap-1.5 text-xs whitespace-nowrap" title="每个协作节点可同时启动的 Subagent 数量">
+      <label className="inline-flex items-center gap-1.5 text-xs whitespace-nowrap" title="每个会话可同时运行的原生 Subagent 数量">
         <span className="text-[var(--text-tertiary)]">Subagent</span>
         <input
           className="research-quota-input"
@@ -840,7 +843,7 @@ export function getCollaborationQueueData(snapshot: CollaborationSnapshot | null
   const currentTenure = snapshot.tenures.find(t => t.id === snapshot.currentTenureId) ?? null;
   const activePlans = currentTenure ? tenurePlans(snapshot, currentTenure) : [];
   const incompleteCount = activePlans.reduce(
-    (sum, plan) => sum + plan.tasks.filter(task => ["blocked", "failed"].includes(planTaskStatusMeta(task.status).tone)).length,
+    (sum, plan) => sum + plan.tasks.filter(task => ["blocked", "failed"].includes(planTaskStatusMeta(task.status, task.error).tone)).length,
     0,
   );
   return {

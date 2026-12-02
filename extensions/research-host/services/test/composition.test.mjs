@@ -6,6 +6,9 @@ import path from 'node:path';
 import { createResearchServices, ResearchSessionError } from '../index.mjs';
 
 function fixture(t) {
+  // Process launches are synthetic. Exercise admission against a fixed host
+  // memory budget so concurrent dashboard builds cannot stall the fixture.
+  t.mock.method(process, 'availableMemory', () => 4 * 1024 ** 3);
   const privateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'research-services-composition-'));
   t.after(() => fs.rmSync(privateDir, { recursive: true, force: true }));
   const principal = { iss: 'urn:pi-dashboard:local-operator', sub: 'local-operator' };
@@ -36,6 +39,7 @@ function fixture(t) {
     spawn: async (cwd, { spawnToken }) => {
       const id = 'worker-' + ++launches;
       if (spawnOutcome === 'unknown') throw new Error('synthetic process response lost');
+      if (spawnOutcome === 'pending') return { success: true, spawnToken };
       const researchSession = refs.get(spawnToken).researchSession;
       rows.push({ id, cwd, status: 'idle', principalOwner: principal, researchSession,
         nativeRegistrationConfirmed: spawnOutcome !== 'prepared', resWorkflow: { canonicalCwd: cwd, via: 'spawn' } });
@@ -57,13 +61,13 @@ function fixture(t) {
     async restart() { services.dispose(); services = createResearchServices(deps); await services.tick(); },
     ack: (sessionId, promptId) => acknowledgements(sessionId, promptId),
     call: body => services.dispatch.handle({ body, principal }),
-    async selectMain() {
+    async selectMain(maxMultiAgents = 1, maxSubagents = 1) {
       const snapshot = await services.collaboration.snapshot(access);
       const selected = await services.collaboration.mutate(access, {
         action: 'select-main', sessionId: 'lead', expectedRevision: snapshot.revision,
       }, { principal });
       await services.collaboration.mutate(access, { action: 'limits', expectedRevision: selected.revision,
-        maxMultiAgents: 1, maxSubagents: 1 }, { principal });
+        maxMultiAgents, maxSubagents }, { principal });
     },
   };
   return f;
@@ -71,6 +75,139 @@ function fixture(t) {
 
 const tasks = ['one', 'two'].map(id => ({ id, role: 'research-worker', task: 'Synthetic bounded task ' + id,
   stage: '2-experiment', dependsOn: [] }));
+
+for (const reportTool of ['dispatch', 'communication']) {
+  test(`${reportTool} accepts a branch result after its unstarted nested plan was cancelled`, async t => {
+    const f = fixture(t);
+    await f.selectMain(2);
+    await f.call({ sessionId: 'lead', action: 'plan', planId: 'root', tasks });
+    const sessionId = 'worker-1';
+    const nested = { sessionId, planId: 'nested' };
+    const queued = await f.call({ ...nested, action: 'plan', tasks });
+    assert.deepEqual(queued.plans[0].tasks.map(t => [t.status, t.waitingReason]), [['queued', 'capacity'], ['queued', 'capacity']]);
+    await f.call({ ...nested, action: 'cancel', reason: 'Parent asked me to finish these two checks locally' });
+    await f.restart();
+    const report = { sessionId, action: 'report', status: 'completed', summary: 'Verified both sources locally', evidence: ['results/checks.json'] };
+    if (reportTool === 'communication') {
+      const result = await f.services().communication.handle({ principal: f.principal, body: { ...report, requestId: 'verified' } });
+      assert.equal(result.message.status, 'completed');
+    } else {
+      assert.equal((await f.call(report)).assignment.status, 'completed');
+    }
+    const [root] = (await f.call({ sessionId: 'lead', action: 'status' })).plans;
+    assert.equal(root.tasks[0].status, 'completed');
+    assert.deepEqual(root.tasks[0].evidence, report.evidence);
+    assert.equal(f.launches(), 2);
+  });
+}
+
+for (const failed of [false, true]) {
+  test(`communication reports respect an already registered nested worker after cancellation (failed=${failed})`, async t => {
+    const f = fixture(t);
+    await f.selectMain(2);
+    await f.call({ sessionId: 'lead', action: 'plan', planId: 'root', tasks: tasks.slice(0, 1) });
+    const branch = { sessionId: 'worker-1', planId: 'nested' };
+    await f.call({ ...branch, action: 'plan', tasks, concurrency: 1 });
+    if (failed) await f.call({ sessionId: 'worker-2', action: 'report', status: 'failed', summary: 'Source could not be verified' });
+    await f.call({ ...branch, action: 'cancel', reason: 'Finish locally' });
+    const report = f.services().communication.handle({ principal: f.principal, body: {
+      sessionId: branch.sessionId, action: 'report', requestId: 'final', status: 'completed', summary: 'Local checks finished',
+    } });
+    if (failed) await assert.rejects(report, { statusCode: 409, code: 'research-dispatch-child-failure-unresolved' });
+    else assert.equal((await report).message.status, 'completed');
+  });
+}
+
+for (const [limit, coordinators] of [[4, 3], [2, 2], [1, 1]]) {
+  test(`tree quota ${limit} drains nested plans from ${coordinators} coordinators one leaf at a time`, async t => {
+    const f = fixture(t);
+    await f.selectMain(limit, 1);
+    const rootTasks = Array.from({ length: coordinators }, (_, i) => ({ ...tasks[0], id: 'branch-' + i }));
+    await f.call({ sessionId: 'lead', action: 'plan', planId: 'root-plan', concurrency: 4, tasks: rootTasks });
+    const branches = f.rows.slice(1);
+    assert.equal(branches.length, coordinators);
+    for (const branch of branches) {
+      const { plans } = await f.call({ sessionId: branch.id, action: 'plan', planId: 'nested-plan', concurrency: 2, tasks });
+      assert.equal(plans[0].concurrency, Math.min(2, limit));
+      if (coordinators === limit && branch !== branches.at(-1)) assert.equal(f.launches(), coordinators);
+    }
+    for (let i = 0; i < coordinators * tasks.length; i++) {
+      const nested = f.services().dispatch.listForScope(f.scope).filter(p => p.parentSessionId !== 'lead').flatMap(p => p.tasks);
+      const running = nested.filter(task => task.status === 'running');
+      assert.equal(f.launches(), coordinators + i + 1);
+      assert.equal(running.length, 1);
+      assert.equal(nested.filter(task => task.status === 'completed').length, i);
+      assert.equal(nested.filter(task => task.status === 'queued' && task.waitingReason === 'capacity').length, nested.length - i - 1);
+      assert.ok(nested.every(task => !task.error));
+      await assert.rejects(f.services().sessions.create({ principal: f.principal, body: {
+        parentSessionId: 'lead', requestId: 'extra-root-task', role: tasks[0].role, task: 'Extra root task', stage: tasks[0].stage,
+      } }), { code: 'research-session-concurrency-limit' });
+      await f.call({ sessionId: running[0].sessionId, action: 'report', status: 'completed', summary: 'Leaf finished' });
+      // At a saturated quota the coordinator must finish its own assignment
+      // once its last leaf reports so the next waiting branch can proceed.
+      if (limit === coordinators) {
+        const parentId = f.deps.getSession(running[0].sessionId).researchSession.parentSessionId;
+        if (!f.services().dispatch.isWaitingCoordinator(parentId)) {
+          await f.call({ sessionId: parentId, action: 'report', status: 'completed', summary: 'Branch finished' });
+        }
+      }
+      await f.services().tick();
+    }
+    if (limit !== coordinators) for (const branch of branches) {
+      await f.call({ sessionId: branch.id, action: 'report', status: 'completed', summary: 'Branch finished' });
+    }
+    assert.equal((await f.call({ sessionId: 'lead', action: 'status' })).plans[0].status, 'completed');
+  });
+}
+
+test('one Multi-Agent slot makes progress through all three delegation depths', async t => {
+  const f = fixture(t);
+  await f.selectMain(1, 4);
+  let sessionId = 'lead';
+  for (let depth = 1; depth <= 3; depth++) {
+    const { plans } = await f.call({ sessionId, action: 'plan', planId: 'next-depth', tasks: tasks.slice(0, 1) });
+    sessionId = plans[0].tasks[0].sessionId;
+    assert.equal(f.deps.getSession(sessionId).researchSession.depth, depth);
+  }
+  for (const child of f.rows.slice(1).reverse()) {
+    await f.call({ sessionId: child.id, action: 'report', status: 'completed', summary: 'Branch finished' });
+  }
+  assert.equal((await f.call({ sessionId: 'lead', action: 'status' })).plans[0].status, 'completed');
+});
+
+test('an unregistered deadlock-breaker keeps sibling plans queued across restart', async t => {
+  const f = fixture(t);
+  await f.selectMain(2, 4);
+  await f.call({ sessionId: 'lead', action: 'plan', planId: 'root', tasks });
+  const branches = f.rows.slice(1);
+  f.setSpawnOutcome('pending');
+  await Promise.all(branches.map(branch => f.call({ sessionId: branch.id, action: 'plan', planId: 'nested', tasks })));
+  await f.restart();
+  const nested = f.services().dispatch.listForScope(f.scope).filter(plan => plan.parentSessionId !== 'lead').flatMap(plan => plan.tasks);
+  assert.equal(f.launches(), 3);
+  assert.equal(nested.filter(task => task.spawnToken && !task.sessionId).length, 1);
+  assert.equal(nested.filter(task => task.status === 'queued' && task.waitingReason === 'capacity').length, 3);
+});
+
+test('native subagents and nested direct sessions acquire independent slots', async t => {
+  const f = fixture(t);
+  await f.selectMain(4, 1);
+  await f.call({ sessionId: 'lead', action: 'plan', planId: 'two-branches', tasks });
+  const direct = (parentSessionId, requestId) => f.services().sessions.create({ principal: f.principal, body: {
+    parentSessionId, requestId, role: tasks[0].role, task: tasks[0].task, stage: tasks[0].stage,
+  } });
+  const native = (sessionId, requestId) => f.services().collaboration.native(f.access, {
+    sessionId, requestId, action: 'subagent-acquire', attemptId: 'native-attempt',
+  }, { principal: f.principal });
+  assert.equal((await native('worker-1', 'native-one')).status, 'acquired');
+  await direct('worker-1', 'grandchild-one');
+  await direct('worker-2', 'grandchild-two');
+  assert.equal((await native('worker-2', 'native-one')).status, 'acquired');
+  for (const id of ['worker-1', 'worker-2']) {
+    assert.equal((await native(id, 'native-two')).status, 'queued');
+    await assert.rejects(direct(id, 'extra-grandchild'), { code: 'research-session-concurrency-limit' });
+  }
+});
 
 test('queued peer mail survives restart and is delivered when a parent report frees its slot', async t => {
   const f = fixture(t);
@@ -338,12 +475,16 @@ test('child with an open parent request cannot prematurely report blocked until 
 
 test('parent can reopen blocked, completed, and exited tasks in the original child session via reopen or downward communication', async t => {
   const f = fixture(t);
-  const resumedSessions = [];
-  f.deps.history = () => f.rows;
+  const resumedSessions = [], archive = [];
+  f.deps.history = () => [...f.rows, ...archive];
   f.deps.resumeSession = async (session) => {
     resumedSessions.push(session.id);
     const row = f.rows.find(item => item.id === session.id);
     if (row) row.status = 'idle';
+    else {
+      const { archivedAt, ...registered } = session;
+      f.rows.push({ ...registered, status: 'idle' });
+    }
     return { success: true, pid: 9999 };
   };
   await f.restart();
@@ -370,7 +511,9 @@ test('parent can reopen blocked, completed, and exited tasks in the original chi
   // 2. Worker-1 completes, exits again, and parent reopens the completed task via downward research_communication.
   await f.call({ sessionId: 'worker-1', action: 'report', status: 'completed', summary: 'First pass done', evidence: [] });
   assert.equal((await f.call({ sessionId: 'lead', action: 'status' })).plans[0].status, 'completed');
-  workerRow.status = 'ended';
+  const { status: _status, ...archivedWorker } = workerRow;
+  archive.push({ ...archivedWorker, archivedAt: Date.now() });
+  f.rows.splice(f.rows.indexOf(workerRow), 1);
   const followup = await f.services().communication.handle({
     body: { sessionId: 'lead', action: 'send', to: 'worker-1', kind: 'decision', requestId: 'reopen-via-comm', summary: 'Add one more verification column' },
     principal: f.principal,

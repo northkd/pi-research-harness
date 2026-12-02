@@ -167,6 +167,8 @@ function planTaskBadgeClass(tone: PlanTaskStatusTone): string {
   switch (tone) {
     case "completed":
       return "border-emerald-500/30 bg-emerald-500/10 text-[var(--accent-green)]";
+    case "cancelled":
+      return "border-[var(--border-primary)] bg-[var(--bg-tertiary)] text-[var(--text-tertiary)]";
     case "blocked":
     case "failed":
       return "border-red-500/35 bg-red-500/15 text-[var(--accent-red)] font-semibold";
@@ -676,7 +678,7 @@ export function ResearchAgentCanvas({
   const renderSessionCard = (node: CanvasNode, cluster: CanvasSessionCluster, planTaskSummary?: PlanTaskProgressSummary) => {
     const row = cluster.sessionExec;
     const liveNode = !(stale && row.source === "observation") && isLive(row.status);
-    const taskMeta = planTaskSummary ? planTaskStatusMeta(planTaskSummary.rawStatus) : null;
+    const taskMeta = planTaskSummary ? planTaskStatusMeta(planTaskSummary.rawStatus, planTaskSummary.error) : null;
     const isTaskIncompleteEnded = taskMeta?.tone === "blocked" || taskMeta?.tone === "failed";
     const taskReason = planTaskSummary?.error || planTaskSummary?.summary || planTaskSummary?.waitingReason;
     const parentExecId = sessionParents.get(row.id);
@@ -718,7 +720,9 @@ export function ResearchAgentCanvas({
     const showUnlinkedCreator = parentConflict || (isAgentCreated && !parentCluster);
     const isExpanded = expandedSessionIds.has(row.id);
 
-    const borderClass = liveNode
+    const borderClass = taskMeta?.tone === "cancelled"
+      ? "border-l-[var(--border-primary)]"
+      : liveNode
       ? "border-l-[var(--accent-green)]"
       : isTaskIncompleteEnded || ["failed", "blocked"].includes(row.status)
       ? "border-l-[var(--accent-red)]"
@@ -936,10 +940,12 @@ export function ResearchAgentCanvas({
     const isExpanded = !collapsedPlanIds.has(rawPlan.id);
     const isHighlighted = highlightedPlanId === rawPlan.id;
     const incompleteEnded = plan.blocked + plan.failed;
-    const incompletePercent = plan.total > 0 ? Math.min(100 - plan.progressPercent, Math.round((incompleteEnded / plan.total) * 100)) : 0;
+    const incompletePercent = plan.effectiveTotal > 0 ? Math.min(100 - plan.progressPercent, Math.round((incompleteEnded / plan.effectiveTotal) * 100)) : 0;
     const borderClass =
       incompleteEnded > 0 && plan.state === "ended"
         ? "border-l-[var(--accent-red)]"
+        : plan.isCancelled
+        ? "border-l-[var(--border-primary)]"
         : plan.state === "ended"
         ? "border-l-[var(--accent-green)]"
         : plan.state === "queued"
@@ -948,7 +954,9 @@ export function ResearchAgentCanvas({
     const statusText =
       incompleteEnded > 0 && plan.state === "ended"
         ? `受阻/未完成 ${incompleteEnded}`
-        : plan.completed === plan.total && plan.total > 0
+        : plan.isCancelled
+        ? plan.cancelled > 0 ? `已取消 ${plan.cancelled}` : "已取消"
+        : plan.completed === plan.effectiveTotal && plan.effectiveTotal > 0
         ? "全部完成"
         : plan.queued > 0 && plan.inProgress === 0
         ? `排队 ${plan.queued}`
@@ -956,6 +964,8 @@ export function ResearchAgentCanvas({
     const statusClass =
       incompleteEnded > 0 && plan.state === "ended"
         ? "font-semibold text-[var(--accent-red)]"
+        : plan.isCancelled
+        ? "text-[var(--text-tertiary)]"
         : plan.state === "ended"
         ? "font-medium text-[var(--accent-green)]"
         : plan.state === "queued"
@@ -997,10 +1007,11 @@ export function ResearchAgentCanvas({
               <div className="flex items-center justify-between gap-1.5 text-[10px]">
                 <span className={statusClass}>
                   {statusText}
+                  {plan.cancelled > 0 && !plan.isCancelled ? ` · 已取消 ${plan.cancelled}` : ""}
                   {plan.inProgress > 0 && plan.queued > 0 ? ` · 排队 ${plan.queued}` : ""}
                 </span>
                 <span className="font-mono text-[var(--text-secondary)]">
-                  {plan.completed}/{plan.total} ({plan.progressPercent}%)
+                  {plan.completed}/{plan.effectiveTotal} ({plan.progressPercent}%)
                 </span>
               </div>
             </div>
@@ -1016,10 +1027,12 @@ export function ResearchAgentCanvas({
     const isExpanded = expandedTaskIds.has(taskKey);
     const parentPlan = filteredPlans.find(plan => plan.id === planId);
     const taskHeadline = resolveAgentLabel(labelLookups, { sessionId: task.sessionId, planId, taskId: task.id, role: task.role });
-    const taskMeta = planTaskStatusMeta(task.rawStatus);
+    const taskMeta = planTaskStatusMeta(task.rawStatus, task.error);
     const isIncompleteEnded = taskMeta.tone === "blocked" || taskMeta.tone === "failed";
     const waitLabel = isIncompleteEnded
       ? readableLabel(task.error) || readableLabel(task.summary) || taskMeta.label
+      : taskMeta.tone === "cancelled"
+      ? taskMeta.label
       : task.state === "ended"
       ? "Ended"
       : TREE_WAIT_TEXT[task.waitingReason ?? ""] ?? "Queued";
@@ -1028,6 +1041,8 @@ export function ResearchAgentCanvas({
         ? "Blocked · 未完成"
         : taskMeta.tone === "failed"
         ? "Failed · 未完成"
+        : taskMeta.tone === "cancelled"
+        ? taskMeta.label
         : task.state === "ended"
         ? "Ended"
         : task.state === "queued"
@@ -1465,8 +1480,8 @@ export function ResearchAgentCanvas({
                   (item.kind === "subagent-role" && item.group.executions.some(ex => !(stale && ex.source === "observation") && isLive(ex.status))) ||
                   (item.kind === "subagent-run" && !(stale && item.execution.source === "observation") && isLive(item.execution.status));
                 const isIncompleteEdge =
-                  (item.kind === "session" && Boolean(item.planTask) && ["blocked", "failed"].includes(planTaskStatusMeta(item.planTask?.rawStatus).tone)) ||
-                  (item.kind === "plan-task" && ["blocked", "failed"].includes(planTaskStatusMeta(item.task.rawStatus).tone)) ||
+                  (item.kind === "session" && Boolean(item.planTask) && ["blocked", "failed"].includes(planTaskStatusMeta(item.planTask?.rawStatus, item.planTask?.error).tone)) ||
+                  (item.kind === "plan-task" && ["blocked", "failed"].includes(planTaskStatusMeta(item.task.rawStatus, item.task.error).tone)) ||
                   (item.kind === "plan" && item.plan.state === "ended" && item.plan.blocked + item.plan.failed > 0);
                 const isQueuedEdge =
                   item.kind === "plan-task"

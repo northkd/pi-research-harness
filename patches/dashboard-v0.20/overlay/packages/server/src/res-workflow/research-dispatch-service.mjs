@@ -7,6 +7,11 @@ import { ResearchSessionError, RESEARCH_SESSION_LIMITS, RESEARCH_SESSION_STAGES,
 
 export const RESEARCH_DISPATCH_LIMITS = Object.freeze({ maxTasks: 64, maxConcurrency: 4, maxPlans: 512, maxPlanBytes: 2 * 1024 * 1024, registrationGraceMs: 120_000, receiptRetryMs: 30_000 });
 const TERMINAL = new Set(['completed', 'failed', 'blocked']);
+const CANCELLED = 'research-dispatch-cancelled';
+const completedOrCancelled = task => task.status === 'completed' || (task.status === 'blocked' && task.error === CANCELLED);
+function isCancelledPlan(plan) {
+  return plan.status === 'blocked' && plan.error === CANCELLED && plan.tasks.every(completedOrCancelled);
+}
 const ACTIVE = new Set(['launching', 'running', 'recovery-required']);
 const ENDED = new Set(['ended', 'closed', 'archived']);
 /** Shared mailbox/roster state. Terminal task or session state takes precedence. */
@@ -428,8 +433,8 @@ export function createResearchDispatchService(deps) {
       const found = [...plans.values()].find(plan => plan.kind === 'plan' && plan.parentSessionId === verified.parent.id && scopeMatches(plan, verified) && (plan.id === body.planId || plan.clientPlanId === body.planId));
       if (!found) fail(404, 'research-dispatch-plan-not-found');
       if (!TERMINAL.has(found.status)) {
-        const plan = clone(found); plan.status = 'blocked'; plan.error = 'research-dispatch-cancelled'; plan.cancelReason = body.reason;
-        blockPending(plan, 'research-dispatch-cancelled');
+        const plan = clone(found); plan.status = 'blocked'; plan.error = CANCELLED; plan.cancelReason = body.reason;
+        blockPending(plan, CANCELLED);
         plan.finishedAt = now().toISOString(); persist(plan);
       }
       // Cancellation settles the ledger, not proof of process termination.
@@ -439,9 +444,12 @@ export function createResearchDispatchService(deps) {
       if (!TERMINAL.has(body.status) || !string(body.summary, 4000)) fail(400, 'research-dispatch-report-invalid');
       const evidence = body.evidence ?? [];
       if (!Array.isArray(evidence) || evidence.length > 16 || evidence.some(file => !string(file, 1024) || path.isAbsolute(file) || file.split(/[\\/]/).includes('..'))) fail(400, 'research-dispatch-evidence-invalid');
-      if (activeFor(verified.parent.id, verified).length) fail(409, 'research-dispatch-children-pending');
       const ownPlans = [...plans.values()].filter(plan => plan.kind === 'plan' && plan.parentSessionId === verified.parent.id && scopeMatches(plan, verified));
-      if (body.status === 'completed' && ownPlans.some(plan => plan.status !== 'completed')) fail(409, 'research-dispatch-child-failure-unresolved');
+      if (body.status === 'completed' && !ownPlans.every(plan =>
+        plan.status === 'completed' ? plan.tasks.every(completedOrCancelled) : isCancelledPlan(plan))) {
+        fail(409, 'research-dispatch-child-failure-unresolved');
+      }
+      if (ownPlans.some(plan => !TERMINAL.has(plan.status))) fail(409, 'research-dispatch-children-pending');
       const matches = [...plans.values()].flatMap(plan => plan.kind === 'plan' && scopeMatches(plan, verified) ? plan.tasks.filter(task => matchesTask(plan, task, verified.parent)).map(task => ({ plan, task })) : []);
       if (matches.length !== 1) fail(404, 'research-dispatch-assignment-not-found');
       const plan = clone(matches[0].plan), task = plan.tasks.find(row => row.id === matches[0].task.id), provenance = researchProvenanceOf(verified.parent);

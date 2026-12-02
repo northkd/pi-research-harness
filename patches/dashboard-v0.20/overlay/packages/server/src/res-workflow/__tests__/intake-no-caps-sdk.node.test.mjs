@@ -58,8 +58,12 @@ test('actual SDK reads 40 pages over 9 model requests and more than 128 KiB with
   const body = 'q'.repeat(40 * 4096), source = {id: 'src-fixture', kind: 'file', label: 'Synthetic fixture',
     sha256: digest(body), bytes: Buffer.byteLength(body), incomplete: false, unverified: true};
   const intents = [], drafts = [];
+  const snapshot = {sources: [source], content: {[source.id]: body}, partial: false,
+    skipped: [], progress: {files: 1, sessions: 0, bytes: body.length}};
+  const sessionIds = [];
   let calls = 0;
-  const runtime = {async *streamSimple() {
+  const runtime = {async *streamSimple(_model, _context, options) {
+    sessionIds.push(options.sessionId);
     const call = calls++;
     const content = call < 8 ? Array.from({length: 5}, (_, i) => ({type: 'toolCall', id: `read-${call}-${i}`, name: 'read_source',
       arguments: {sourceId: source.id, offsetBytes: (call * 5 + i) * 4096, limitBytes: 4096}})) : [{type: 'text', text: proposal('R001')}];
@@ -67,11 +71,11 @@ test('actual SDK reads 40 pages over 9 model requests and more than 128 KiB with
     yield {type: 'done', reason: message.stopReason, message};
   }};
   const resolved = resolvedFor(runtime);
-  const result = await runReadonlyAdoptionAgent({resolved, snapshot: {sources: [source], content: {[source.id]: body}, partial: false,
-    skipped: [], progress: {files: 1, sessions: 0, bytes: body.length}}, signal: new AbortController().signal,
+  const result = await runReadonlyAdoptionAgent({resolved, snapshot, signal: new AbortController().signal,
     assertScope: noOp, assertHistoryOwnership: noOp, resolveCurrentModel: async () => resolved,
     onBeforeSend: async intent => {intents.push(intent);}, onDraftCandidate: async draft => {drafts.push(draft);}});
   assert.equal(calls, 9); assert.equal(result.progress.requests, 9); assert.equal(result.progress.toolCalls, 40);
+  assert.deepEqual(new Set(sessionIds), new Set([`res-workflow-adopt-${digest(snapshot).slice(0, 24)}`]));
   assert.ok(result.progress.readBytes > 128 * 1024); assert.equal(result.coverage.completeSources, 1);
   assert.equal(result.coverage.partial, false); assert.equal(drafts.length, 1); assert.equal(drafts[0].validation, 'valid');
   assert.deepEqual(intents.map(intent => intent.request), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
@@ -107,7 +111,9 @@ for (const legacyCap of [undefined, 0]) test(`actual SDK completes repeated repa
       consent: {scope: 'this-job', budgetMayIncreaseCharges: true, unknownRetryMayBillAgain: true}}})});
   const before = await fs.readFile(path.join(root, 'grant.json'));
   let calls = 0;
-  const runtime = {async *streamSimple(_model, context) {
+  const sessionIds = [];
+  const runtime = {async *streamSimple(_model, context, options) {
+    sessionIds.push(options.sessionId);
     const content = context.messages.findLast(message => message.role === 'user').content;
     const input = JSON.parse(typeof content === 'string' ? content : content.map(part => part.text ?? '').join(''));
     calls++;
@@ -122,6 +128,7 @@ for (const legacyCap of [undefined, 0]) test(`actual SDK completes repeated repa
       readBatch: async () => ({prompt, sources: [source]}), readAttempts: nodeId => store.attempts(nodeId), readCheckpoint: nodeId => store.readCheckpoint(nodeId),
       onBeforeSend: draft => store.beforeSend(draft, lease), onReceipt: receipt => store.receipt(receipt), onCheckpoint: checkpoint => store.checkpoint(checkpoint), onProgress: noOp});
     assert.equal(result.outcome, 'complete'); assert.equal(calls, 6); assert.equal(result.checkpoints.length, 2);
+    assert.deepEqual(new Set(sessionIds), new Set([binding.jobId]));
     const state = await store.state({strict: true}); assert.equal(state.attempts.filter(row => row.intent.nodeId === 'batch-0').length, 5);
     assert.equal(state.attempts.reduce((total, row) => total + row.receipt.usage.totalTokens, 0), 72);
     assert.deepEqual(await fs.readFile(path.join(root, 'grant.json')), before);

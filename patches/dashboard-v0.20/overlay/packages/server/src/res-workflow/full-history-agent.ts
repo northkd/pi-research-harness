@@ -65,6 +65,7 @@ export async function runFullHistoryAgent(deps: FullHistoryAgentRunnerDeps): Pro
   visit(plan.nodes.at(-1)!.id);
   if (ancestors.size !== plan.nodes.length) fail("analysis-full-agent-plan-invalid");
   const own = new AbortController(), signal = AbortSignal.any([deps.signal, own.signal]), workerEpoch = deps.workerEpoch, jobId = deps.jobId;
+  const sessionId = deps.sessionId?.trim() || jobId;
   const modelIdentity = (value: { provider: string; id: string; fingerprint: string; contextWindow: number; maxTokens: number; baseUrl?: string; model: unknown }) => JSON.stringify([value.provider, value.id, value.fingerprint, value.contextWindow, value.maxTokens, value.baseUrl, value.model]);
   const pinnedModel = modelIdentity(deps.resolved);
   // Preserve and validate historical budget records without applying their counts.
@@ -194,7 +195,7 @@ export async function runFullHistoryAgent(deps: FullHistoryAgentRunnerDeps): Pro
           state.intent = issued; history.push({ intent: issued }); attemptIds.add(issued.attemptId); slots.add(issued.slot); if (issued.bucket === "base") baseUsed++; else reserveUsed++;
           if (!Number.isSafeInteger(baseUsed + reserveUsed) || baseUsed > grant.baseRequests) throw new FatalBoundary("analysis-full-agent-budget-invalid");
           await boundary(); state.dispatched = true;
-          const stream = deps.resolved.runtime.streamSimple(fullHistoryAgentRequestModel(deps.resolved.model), normalized, { signal: attemptSignal, maxTokens, temperature: 0, reasoning: undefined, maxRetries: 0, timeoutMs: limits.requestMs } as any);
+          const stream = deps.resolved.runtime.streamSimple(fullHistoryAgentRequestModel(deps.resolved.model), normalized, { signal: attemptSignal, sessionId, maxTokens, temperature: 0, reasoning: undefined, maxRetries: 0, timeoutMs: limits.requestMs } as any);
           iterator = stream[Symbol.asyncIterator]();
           let textDeltaBytes = 0, thinkingDeltaBytes = 0, ended = false;
           while (true) {

@@ -26,6 +26,41 @@ const label = (name: string) => name;
 afterEach(cleanup);
 
 describe('research collaboration canvas', () => {
+  it('renders cancelled task and plan nodes neutrally without lowering effective completion', () => {
+    const clusters = makeClusters(2);
+    clusters[1]!.sessionExec.status = 'ended';
+    const plans: CollaborationPlan[] = [{
+      id: 'mixed', parentSessionId: 's-0', status: 'blocked', error: 'research-dispatch-cancelled', tasks: [
+        { id: 'done', role: 'review', task: 'Evidence verified', status: 'completed' },
+        { id: 'cancelled-session', role: 'review', task: 'Unneeded session', status: 'blocked', error: 'research-dispatch-cancelled', sessionId: 's-1' },
+      ],
+    }, {
+      id: 'cancelled', parentSessionId: 's-0', status: 'blocked', error: 'research-dispatch-cancelled', tasks: [
+        { id: 'unused', role: 'review', task: 'Unneeded branch', status: 'blocked', error: 'research-dispatch-cancelled' },
+      ],
+    }, {
+      id: 'raw-cancelled', parentSessionId: 's-0', status: 'cancelled', tasks: [],
+    }];
+    render(<ResearchAgentCanvas clusters={clusters} plans={plans} mainSessionId="s-0"
+      stale={false} onAgent={vi.fn()} statusLabel={label} roleLabel={label} />);
+    const planNodes = screen.getAllByTestId('canvas-plan-node');
+    expect(planNodes[0]!.textContent).toContain('1/1 (100%)');
+    expect(planNodes[0]!.textContent).toContain('已取消 1');
+    expect(planNodes[0]!.textContent).not.toContain('全部完成');
+    expect(planNodes[1]!.textContent).toContain('已取消 1');
+    expect(planNodes[2]!.textContent).toContain('已取消');
+    expect(planNodes[2]!.textContent).not.toContain('已取消 0');
+    for (const planNode of planNodes) {
+      expect(planNode.closest('.research-fleet-card')?.className).toContain('border-l-[var(--border-primary)]');
+    }
+    const sessionBadge = screen.getByTestId('canvas-session-plan-task-status');
+    expect(sessionBadge.textContent).toBe('已取消');
+    expect(sessionBadge.className).toContain('text-[var(--text-tertiary)]');
+    expect(screen.getByRole('button', { name: 'Plan 任务 Unneeded branch（已取消）' }).textContent).toContain('已取消');
+    for (const node of [...planNodes, ...screen.getAllByTestId('canvas-session-node'), ...screen.getAllByTestId('canvas-queued-task-node')]) {
+      expect(node.textContent).not.toMatch(/受阻|未完成|失败/);
+    }
+  });
   it('resolves unnamed peer sessions from plan tasks without exposing opaque titles', () => {
     const from = '01a226dd-3fcd-7583-804a-ba3e3a416eeb';
     const to = '01a226db-18fd-704e-8621-a44a351fc53d';

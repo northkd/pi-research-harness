@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ResWorkflowProposal, ResWorkflowSource } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import type { ResolvedAnalysisModel } from "./strict-model.js";
 
@@ -124,7 +125,7 @@ export function prepareAnalysisPrompt(sources: ResWorkflowSource[], content: Rec
   return result(prepared.prompt, prepared.excerptedSourceCount);
 }
 
-export async function analyzeSnapshot(resolved: ResolvedAnalysisModel, prompt: string, signal: AbortSignal, beforeSend?: () => Promise<void>): Promise<string> {
+export async function analyzeSnapshot(resolved: ResolvedAnalysisModel, prompt: string, signal: AbortSignal, beforeSend?: () => Promise<void>, sessionId?: string): Promise<string> {
   const { maxTokens, promptByteBudget } = analysisBudget(resolved);
   // Bytes upper-bound tokens conservatively, including non-ASCII research text.
   if (Buffer.byteLength(prompt) > promptByteBudget) throw new Error("model-context-budget-exceeded");
@@ -140,7 +141,7 @@ export async function analyzeSnapshot(resolved: ResolvedAnalysisModel, prompt: s
     systemPrompt: ADOPTION_SYSTEM_PROMPT,
     messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
     tools: [],
-  }, { maxTokens, temperature: 0, signal });
+  }, { maxTokens, temperature: 0, signal, sessionId: sessionId?.trim() || `res-workflow-snapshot-${createHash("sha256").update(prompt).digest("hex").slice(0, 24)}` });
   let output = "";
   let done = false;
   for await (const event of stream) {

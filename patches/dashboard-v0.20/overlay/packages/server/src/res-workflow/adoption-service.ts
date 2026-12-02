@@ -150,7 +150,7 @@ function requireAgentConsent(consent: ResWorkflowConsent): void {
 
 export async function resolveInstalledResearchLoopRoot(): Promise<string> {
   // The portable launcher already supplies this operator-owned startup path.
-  // Honor it before the historical sibling-install layout; a bad explicit
+  // Honor it before release discovery; a bad explicit
   // configuration must not silently load a different research backend.
   const configured = process.env.PI_RESEARCH_LOOP_ROOT;
   if (configured !== undefined) {
@@ -165,7 +165,7 @@ export async function resolveInstalledResearchLoopRoot(): Promise<string> {
   }
   let ancestor = path.dirname(fileURLToPath(import.meta.url));
   for (let depth = 0; depth < 12; depth++) {
-    const candidate = path.join(ancestor, "research-loop");
+    const candidate = path.join(ancestor, "releases/harness-0.20-ee2e0e0/extensions/research-loop");
     try {
       const info = await lstat(candidate);
       if (!info.isDirectory() || info.isSymbolicLink()) throw new ResWorkflowError(503, "research-backend-unavailable");
@@ -425,6 +425,7 @@ export function createResWorkflowService(deps: ResWorkflowServiceDeps) {
       let draftSaveFailed = false;
       const assertLive = async () => { await check(access, operation, combined); await requireCurrent(access, operation); };
       const result = await Promise.race([(deps.runAgent ?? runReadonlyAdoptionAgent)({
+        sessionId: operation.adoption.id,
         resolved: { ...fresh, agentFactory } as Parameters<typeof runReadonlyAdoptionAgent>[0]["resolved"], snapshot, signal: combined,
         assertScope: assertLive,
         assertHistoryOwnership: async () => { await assertLive(); await validateHistoryOwnership(access, snapshot); await assertLive(); },
@@ -579,6 +580,7 @@ export function createResWorkflowService(deps: ResWorkflowServiceDeps) {
       return { selectedHistories: metadata.histories.length, completedHistories: historyComplete.length, emptyHistories: metadata.histories.filter(history => history.chunkCount === 0 && !!history.emptyReason).length, eligibleMessages: metadata.eligibleMessages, completedMessages: completed.filter(node => node.historyId).reduce((sum, node) => sum + (node.eligibleMessages ?? 0), 0), eligibleBytes: metadata.eligibleBytes, completedBytes: completed.filter(node => node.historyId).reduce((sum, node) => sum + (node.eligibleBytes ?? 0), 0), completedBatches: completed.length, totalBatches: metadata.batchCount };
     };
     const result = await (deps.runFullHistoryReview ?? runFullHistoryReview)({
+      sessionId: operation.adoption.id,
       plan: { ...plan, maxRequests: plan.nodes.length }, resolved: { ...resolved, agentFactory } as Parameters<typeof runFullHistoryReview>[0]["resolved"], signal,
       assertScope: assertLive,
       assertHistoryOwnership: async () => { await assertLive(); await validateHistoryOwnership(access, snapshot); await assertLive(); },

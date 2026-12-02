@@ -28,7 +28,7 @@ export interface AnalysisModelRuntime {
   getPhysicalModel(provider: string, id: string): NativeModel | undefined;
   checkAuth(provider: string): Promise<unknown>;
   getAuth?(model: unknown, options?: { signal?: AbortSignal }): Promise<{ auth?: { baseUrl?: string } } | undefined>;
-  streamSimple(model: unknown, context: unknown, options?: { signal?: AbortSignal; maxTokens?: number; temperature?: number }): AsyncIterable<unknown>;
+  streamSimple(model: unknown, context: unknown, options?: { signal?: AbortSignal; maxTokens?: number; temperature?: number; sessionId?: string }): AsyncIterable<unknown>;
 }
 
 export interface ResolvedAnalysisModel {

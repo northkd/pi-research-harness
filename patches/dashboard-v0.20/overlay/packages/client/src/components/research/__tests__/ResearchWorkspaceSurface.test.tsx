@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ResearchPipelinePage } from "../ResearchPipelinePage.js";
 import { ResearchPersistentDrawer } from "../ResearchWorkspaceSummary.js";
+import { ResearchMainPlanProgress } from "../ResearchPlanProgressBar.js";
+import { summarizePlansForScope } from "../research-plan-topology.js";
 import type { ResearchWorkbenchObservation } from "@blackbelt-technology/pi-dashboard-shared/research-workbench.js";
 import type { CollaborationSnapshot } from "../use-research-collaboration.js";
 
@@ -31,6 +33,46 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("research workspace surfaces", () => {
+  it("labels a raw cancelled plan without cancelled task records", () => {
+    render(<ResearchMainPlanProgress summary={summarizePlansForScope([
+      { id: "raw-cancelled", parentSessionId: "main", status: "cancelled", tasks: [] },
+    ])} />);
+    const pill = screen.getByTestId("plan-progress-open-todo");
+    expect(pill.textContent).toContain("已取消");
+    expect(pill.textContent).not.toContain("已取消 0");
+    expect(pill.querySelector("svg")?.getAttribute("class")).toContain("text-[var(--text-tertiary)]");
+  });
+  it("shows cancelled branches neutrally in progress, todo and the dispatch queue", async () => {
+    const state = emptyCollaboration();
+    state.currentTenureId = "current";
+    state.currentMainSessionId = "main";
+    state.tenures = [{ id: "current", ordinal: 1, mainSessionId: "main", status: "current", startedAt: "2026-11-27T01:00:00Z",
+      sessionIds: ["main"], snapshots: { main: { title: "研究主会话" } } }];
+    state.plans = [{ id: "mixed", parentSessionId: "main", tenureId: "current", status: "blocked", error: "research-dispatch-cancelled", tasks: [
+      { id: "done", role: "review", task: "核验已完成", status: "completed" },
+      { id: "unused", role: "review", task: "取消的证据分支", status: "blocked", error: "research-dispatch-cancelled" },
+    ] }];
+    vi.stubGlobal("fetch", vi.fn(async url => response(String(url).includes("/collaboration") ? state : { data: [] })));
+    render(<ResearchPipelinePage cwd="/test/project" surface="agents" />);
+    const progress = await screen.findByTestId("research-main-plan-progress");
+    expect(within(progress).getByRole("progressbar").getAttribute("aria-valuenow")).toBe("100");
+    expect(progress.textContent).toContain("完成 1/1 (100%)");
+    expect(progress.textContent).toContain("已取消 1");
+    expect(progress.textContent).not.toMatch(/受阻|未完成/);
+    expect(within(progress).getByTestId("plan-progress-open-todo").querySelector("svg")?.getAttribute("class")).toContain("text-[var(--text-tertiary)]");
+    fireEvent.click(within(progress).getByTestId("plan-progress-open-todo"));
+    const panel = screen.getByTestId("research-plan-todo-panel");
+    const cancelledItem = within(panel).getAllByTestId("research-plan-todo-item").find(item => item.textContent?.includes("取消的证据分支"))!;
+    expect(cancelledItem.textContent).toContain("已取消");
+    expect(cancelledItem.className).not.toContain("accent-red");
+    expect(panel.textContent).not.toContain("全部完成");
+    expect(within(panel).queryByRole("tab", { name: /未完成/ })).toBeNull();
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(screen.getByTestId("research-open-queue-modal"));
+    const queue = screen.getByTestId("research-dispatch-queue-modal");
+    expect(within(queue).queryByTestId("research-incomplete-tasks")).toBeNull();
+    expect(queue.textContent).toContain("已取消 1");
+  });
   it("uses task metadata for unnamed tenure members, queue parents and Plan todo titles", async () => {
     const main = '01a226dc-1111-704e-8621-a44a351fc53d';
     const worker = '01a226dd-3fcd-7583-804a-ba3e3a416eeb';
