@@ -1,6 +1,7 @@
 import { ActionListMenuContext } from "@blackbelt-technology/pi-dashboard-client-utils/ActionListMenuContext";
 import { isResWorkflowServiceSession } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import { Confirm } from "@blackbelt-technology/pi-dashboard-client-utils/Confirm";
+import { Dialog } from "@blackbelt-technology/pi-dashboard-client-utils/Dialog";
 import { SessionBillingCost } from "@blackbelt-technology/pi-dashboard-speed-plugin";
 import { DialogPortal } from "@blackbelt-technology/pi-dashboard-client-utils/DialogPortal";
 import {
@@ -22,6 +23,7 @@ import {
   deriveStatusShape,
   getCardPulseClass,
   getCardStripeFxClass,
+  isChatRoutedAskUser,
   type StatusShape,
   sourceBadgeColors as sourceBadgeColorsExt,
   sourceIcons,
@@ -61,7 +63,7 @@ import { inferPlatform, pathKey } from "../../lib/session/session-grouping.js";
 import type { SessionDialogKind, SessionMenuActions, SessionMenuCtx } from "../../lib/session/session-menu-items.js";
 import { hasMovedAway, isRemoteOrigin } from "../../lib/session/session-origin-view.js";
 import { useCardSectionVisible, useCardToast, usePluginNames, usePluginSectionFilter } from "../../lib/state/CardSectionsContext.js";
-import { sessionScopeKey, useSessionMenuScope } from "../../lib/state/SessionMenuScopeContext.js";
+import { isContextMenuKey, rowMenuPoint, sessionScopeKey, useSessionMenuScope, useSidebarLongPress } from "../../lib/state/SessionMenuScopeContext.js";
 import { formatRelativeTime, formatTokens } from "../../lib/util/format.js";
 // flows-plugin components (FlowActivityBadge, SessionFlowActions) are
 // rendered exclusively via plugin slot consumers (SessionCardBadgeSlot /
@@ -82,13 +84,15 @@ import { ContextUsageBar } from "./ContextUsageBar.js";
 import { DriverChip } from "./DriverChip.js";
 import { LazySessionCardDialogs } from "./lazy-session-menu.js";
 import { PiBelowFloorWarning } from "./PiBelowFloorWarning.js";
-import { SessionActionsMenu } from "./SessionActionsMenu.js";
+import { SessionActionsMenu, type SessionMenuOpenRequest } from "./SessionActionsMenu.js";
 import { formatElapsed, SessionActivityBar, truncateCommand } from "./SessionActivityBar.js";
 import type { ContextUsageInfo } from "./SessionList.js";
 import { SESSION_TEXT_COLUMN_CLASS, SessionStatusChip, TITLE_ROW_GAP_CLASS } from "./SessionStatusChip.js";
 import { SessionSubcard } from "./SessionSubcard.js";
 import { useSessionCardDragHandle } from "./SortableSessionCard.js";
+import { SidebarDetailsDialog } from "./SidebarDetailsDialog.js";
 import type { SessionNavigationDensity } from "./session-navigation-preferences.js";
+import { TagEditor } from "../tags/TagEditor.js";
 import "./session-navigation.css";
 
 /**
@@ -753,6 +757,11 @@ export function SessionCard({
   onBulkArchive,
   onRename,
   onShutdown,
+  onStop,
+  onStopAfterTurn,
+  onForceKill,
+  onSetTags,
+  allTags,
   onResume,
   onSpawnSibling,
   onSpawnWorktree,
@@ -769,7 +778,7 @@ export function SessionCard({
   retryAttempt,
   hasNotice,
   connectionGeneration = 0,
-  density = "comfortable",
+  density,
 }: {
   session: DashboardSession;
   selectedId?: string;
@@ -853,6 +862,11 @@ export function SessionCard({
   onBulkArchive?: () => void;
   onRename?: (name: string) => void;
   onShutdown?: (id: string) => void;
+  onStop?: () => void;
+  onStopAfterTurn?: () => void;
+  onForceKill?: () => void;
+  onSetTags?: (tags: string[]) => void;
+  allTags?: string[];
   onResume?: (mode: "continue" | "fork") => void;
   /**
    * Spawn a clean sibling session in the parent's cwd, inheriting the
@@ -908,7 +922,7 @@ export function SessionCard({
   historyPhase?: HistoryLoadPhase;
   historyStartedAt?: number;
   connectionGeneration?: number;
-  /** Presentation only: the complete card remains available behind Details. */
+  /** Sidebar density. Standalone callers keep the full card. */
   density?: SessionNavigationDensity;
 }) {
   // dnd-kit drag handle props (attributes + listeners) supplied by
@@ -916,8 +930,9 @@ export function SessionCard({
   // gutter (status dot + source icon column) becomes the drag zone.
   const dragHandleProps = useSessionCardDragHandle();
   const isSelected = selectedId === session.id;
-  const compact = density === "compact";
-  const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const sidebarRow = density !== undefined;
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [tagsOpen, setTagsOpen] = useState(false);
   const [isRenaming, setIsRenaming] = useState(false);
   const canRename = session.status !== "ended" && !!onRename;
   const isAlive = session.status !== "ended";
@@ -1004,7 +1019,7 @@ export function SessionCard({
   const cardFxRef = useFxVisibility<HTMLLIElement>();
   // The history ring's loading arc spins too; observe the card so
   // `.fx-offscreen` pauses it offscreen. See change: show-session-history-load-state.
-  const hasAnimatedFx = (!compact && (isSelected || !!stripeFxClass)) || historyPhase === "loading";
+  const hasAnimatedFx = (sidebarRow ? session.status === "streaming" : isSelected || !!stripeFxClass) || historyPhase === "loading";
   // OpenSpec workflow config gates which action buttons render in the
   // OPENSPEC subcard. See change: redesign-session-card-and-composer
   // (config-driven-workflow).
@@ -1038,10 +1053,10 @@ export function SessionCard({
   );
   const menuScope = useSessionMenuScope();
   const menuKey = sessionScopeKey(session.id);
-  const supportsCardMenu = !isMobile || compact;
+  const supportsCardMenu = !isMobile || sidebarRow;
   const menuOpen = supportsCardMenu && menuScope.state.menuFor === menuKey;
   const setMenuOpen = useCallback(
-    (open: boolean, req?: { source: "trigger" | "hover" | "contextmenu" | "keyboard"; point?: { x: number; y: number }; opener?: HTMLElement | null }) => {
+    (open: boolean, req?: SessionMenuOpenRequest) => {
       if (!open) {
         menuScope.setState({ menuFor: null });
         return;
@@ -1055,7 +1070,15 @@ export function SessionCard({
     },
     [menuScope, menuKey],
   );
+  const longPress = useSidebarLongPress(
+    (point) => setMenuOpen(true, { source: "contextmenu", point, opener: cardElRef.current }),
+    sidebarRow && !isRenaming,
+  );
   const [dialog, setDialog] = useState<SessionDialogKind | null>(null);
+  const restoreCardFocus = useCallback(() => {
+    const card = cardElRef.current;
+    (sidebarRow ? card : card?.querySelector<HTMLElement>("[data-testid^='session-actions-trigger-']"))?.focus({ preventScroll: true });
+  }, [sidebarRow]);
   // A dialog that autofocuses an inner field (Explore's textarea) leaves the
   // focus trap's "previously focused" pointing at that field, so closing it drops
   // focus on <body>. Hand focus back to the card's trigger in that case.
@@ -1064,11 +1087,11 @@ export function SessionCard({
     if (prevDialogRef.current && !dialog) {
       const a = document.activeElement;
       if (!a || a === document.body) {
-        cardElRef.current?.querySelector<HTMLElement>("[data-testid^='session-actions-trigger-']")?.focus();
+        restoreCardFocus();
       }
     }
     prevDialogRef.current = dialog;
-  }, [dialog]);
+  }, [dialog, restoreCardFocus]);
   const navigate = useTrackedNavigate();
   const showToast = useCardToast();
   const { open: openCommitDialog } = useCommitDialog();
@@ -1105,10 +1128,10 @@ export function SessionCard({
       onActivate: () => {
         setMenuOpen(false);
         // An intent action activated with the keyboard must not strand focus on <body>.
-        cardElRef.current?.querySelector<HTMLElement>("[data-testid^='session-actions-trigger-']")?.focus();
+        restoreCardFocus();
       },
     }),
-    [setMenuOpen],
+    [setMenuOpen, restoreCardFocus],
   );
 
   const attachedName = session.attachedProposal || undefined;
@@ -1123,6 +1146,13 @@ export function SessionCard({
       spawnWorktree: onSpawnWorktree ? () => onSpawnWorktree(session) : undefined,
       joinResWorkflow: canJoinResWorkflow ? () => { void researchMembership.join(); } : undefined,
       rename: () => setIsRenaming(true),
+      stop: onStop,
+      stopAfterTurn: onStopAfterTurn,
+      forceKill: onForceKill ? () => {
+        if (window.confirm(i18nT("sessionMenu.forceKillConfirm", undefined, "Force stop this session and terminate its process?"))) onForceKill();
+      } : undefined,
+      tags: onSetTags && !hasMovedAway(session) ? () => setTagsOpen(true) : undefined,
+      details: sidebarRow ? () => setDetailsOpen(true) : undefined,
       archiveSession: () => {
         if (session.status === "ended") onArchive(session.id);
         else setArchiveConfirmOpen(true);
@@ -1172,7 +1202,7 @@ export function SessionCard({
       actions,
     };
     // biome-ignore lint/correctness/useExhaustiveDependencies: live re-derive while open
-  }, [menuOpen, session, working, mergeIsPrimary, isHidden, showSpawn, canRename, canArchive, openspecChanges, openspecReadiness, openspecHasDir, openspecInitialized, openspecPending, openspecConfig, attachmentResolution, ghAvailable, dirtyStatus, onResume, onSpawnSibling, onSpawnWorktree, onShutdown, onSendPrompt, onAttachProposal, onDetachProposal, onReadArtifact, onBulkArchive, onArchive, attachedName, navigate, sectionFolderPath, toastOutcome, openCommitDialog, canJoinResWorkflow, researchMembership.membership, researchMembership.joining, researchMembership.join]);
+  }, [menuOpen, session, working, mergeIsPrimary, isHidden, showSpawn, canRename, canArchive, openspecChanges, openspecReadiness, openspecHasDir, openspecInitialized, openspecPending, openspecConfig, attachmentResolution, ghAvailable, dirtyStatus, onResume, onSpawnSibling, onSpawnWorktree, onShutdown, onStop, onStopAfterTurn, onForceKill, onSetTags, sidebarRow, onSendPrompt, onAttachProposal, onDetachProposal, onReadArtifact, onBulkArchive, onArchive, attachedName, navigate, sectionFolderPath, toastOutcome, openCommitDialog, canJoinResWorkflow, researchMembership.membership, researchMembership.joining, researchMembership.join]);
 
   const onCardContextMenu = (e: React.MouseEvent) => {
     if (isRenaming) return;
@@ -1184,16 +1214,23 @@ export function SessionCard({
     if (document.querySelector("[data-session-dragging]")) return;
     e.preventDefault();
     e.stopPropagation();
-    setMenuOpen(true, { source: "contextmenu", point: { x: e.clientX, y: e.clientY }, opener: document.activeElement as HTMLElement | null });
+    setMenuOpen(true, {
+      source: "contextmenu",
+      point: { x: e.clientX, y: e.clientY },
+      opener: sidebarRow ? cardElRef.current : document.activeElement as HTMLElement | null,
+    });
   };
   const onCardKeyDown = (e: React.KeyboardEvent) => {
-    const isMenuKey = (e.shiftKey && e.key === "F10") || e.key === "ContextMenu";
-    if (!isMenuKey) return;
+    if (!isContextMenuKey(e)) return;
     const target = e.target as Element;
     if (target.closest("input, textarea, [contenteditable='true']")) return;
     e.preventDefault();
     e.stopPropagation();
-    setMenuOpen(true, { source: "keyboard", opener: target as HTMLElement });
+    setMenuOpen(true, {
+      source: "keyboard",
+      opener: target as HTMLElement,
+      point: sidebarRow && cardElRef.current ? rowMenuPoint(cardElRef.current) : undefined,
+    });
   };
 
   function handleConfirmRename(name: string) {
@@ -1202,7 +1239,7 @@ export function SessionCard({
   }
 
   // Simplified mobile card
-  if (isMobile && !compact) {
+  if (isMobile && !sidebarRow) {
     return (
       <li
         ref={hasAnimatedFx ? cardFxRef : undefined}
@@ -1350,226 +1387,54 @@ export function SessionCard({
     );
   }
 
-  return (
-    <li
-      ref={setCardEl}
-      data-session-id={session.id}
-      data-session-card=""
-      onClick={() => onSelect(session.id)}
-      onContextMenu={onCardContextMenu}
-      tabIndex={compact ? 0 : undefined}
-      onKeyDown={(e) => {
-        if (compact && e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-          e.preventDefault();
-          onSelect(session.id);
-          return;
-        }
-        onCardKeyDown(e);
+  const name = getSessionDisplayName(session);
+  const title = isRenaming ? (
+    <InlineRenameInput currentName={name} onConfirm={handleConfirmRename} onCancel={() => setIsRenaming(false)} className="flex-1 min-w-0" />
+  ) : (
+    <span
+      className={`${sidebarRow ? "session-nav-card-title" : "text-[13px] font-medium truncate"} flex-1 min-w-0 ${canRename ? "cursor-text" : ""}`}
+      title={name}
+      onDoubleClick={(e) => {
+        if (!canRename) return;
+        e.stopPropagation();
+        setIsRenaming(true);
       }}
-      /* `group/card` drives the hover-revealed drag bead. The `before:` tick is
-         the 9px connector from the folder's directory rail (drawn by
-         SessionList on the list container) into this card.
-         See change: session-card-directory-rail. */
-      className={compact ? `session-nav-card group/card relative isolate cursor-pointer border rounded-lg ${isSelected ? "session-nav-card-selected" : ""} ${isHidden ? "opacity-40" : ""} ${session.closing ? "opacity-50" : ""}` : `group/card relative isolate pl-1.5 pr-[18px] py-2 cursor-pointer rounded-xl shadow-[inset_0_1px_0_var(--elevation-rim),0_4px_8px_var(--shadow-card)] border hover:shadow-[inset_0_1px_0_var(--elevation-rim),0_6px_12px_var(--shadow-card)] hover:-translate-y-0.5 transition-all duration-200 before:content-[''] before:absolute before:-left-[11px] before:top-[19px] before:w-[9px] before:h-0.5 before:rounded-full before:bg-[var(--rail-directory)] ${
-        isSelected
-          ? "border-[var(--tint-blue-border)] bg-[var(--bg-primary)] ring-1 ring-[var(--tint-blue-border)] card-selected-ring"
-          : "border-[var(--border-subtle)] bg-[var(--bg-primary)]"
-      } ${isHidden ? "opacity-40" : ""} ${session.closing ? "opacity-50" : ""} ${pulseClass}`}
-      data-testid="session-card-desktop"
-      data-density={density}
-      aria-current={isSelected ? "true" : undefined}
     >
-      {/* Static `.card-glow-mask` wrappers carve the card interior out so the
-          rotating glow shows only OUTSIDE the edge (no wash over content).
-          See change: fix-selected-card-light-wash. */}
-      {!compact && isSelected ? (
-        <div className="card-glow-mask card-glow-mask-outer" aria-hidden="true">
-          <div className="card-glow-fx card-glow-fx-outer" />
-        </div>
-      ) : null}
-      {!compact && isSelected ? (
-        <div className="card-glow-mask" aria-hidden="true">
-          <div className="card-glow-fx" />
-        </div>
-      ) : null}
-      {!compact && stripeFxClass ? <div className={`card-stripes-fx ${stripeFxClass}`} aria-hidden="true" /> : null}
-      {!compact && isSelected ? <div className="card-ring-fx" aria-hidden="true" /> : null}
-      {/* Drag bead: an opaque 15x26 pill parked in the directory-rail band to
-          the LEFT of the card, revealed on card hover. Opaque `--bg-primary`
-          + border MASKS the 2px rail behind it, so the grip dots never mush
-          into the line. Replaces the deleted 20px status gutter as the drag
-          zone — keeps `drag-handle-session` for session-drag-reorder tests.
-          See change: session-card-directory-rail. */}
-      {dragHandleProps && !isMobile && (
-        <span
-          {...dragHandleProps}
-          // `card-drag-bead` re-asserts position:absolute AFTER
-          // `.card-selected-ring > *` (index.css) forces relative on every
-          // direct child of a SELECTED card — without it the bead falls into
-          // normal flow and the selected card grows a blank 26px band.
-          className="card-drag-bead absolute -left-[19px] top-1/2 -translate-y-1/2 z-20 flex items-center justify-center w-[15px] h-[26px] rounded-lg bg-[var(--bg-primary)] border border-[var(--border-subtle)] opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 transition-opacity cursor-grab active:cursor-grabbing hover:bg-[var(--bg-tertiary)]"
-          onClick={(e) => e.stopPropagation()}
-          title={i18nT("session.dragToReorder", undefined, "Drag to reorder")}
-          data-testid="drag-handle-session"
-        >
-          {/* Exact 7x13 canvas so flex centering centers the GLYPH. A 3px seed
-              dot + box-shadow would center the seed, not the 6-dot cluster. */}
-          <svg viewBox="0 0 7 13" width="7" height="13" fill="var(--grip-dot)" aria-hidden="true">
-            <circle cx="1.5" cy="1.5" r="1.5" /><circle cx="1.5" cy="6.5" r="1.5" /><circle cx="1.5" cy="11.5" r="1.5" />
-            <circle cx="5.5" cy="1.5" r="1.5" /><circle cx="5.5" cy="6.5" r="1.5" /><circle cx="5.5" cy="11.5" r="1.5" />
-          </svg>
-        </span>
-      )}
-      <div className="flex gap-1.5">
-      {/* Card content */}
-      <div className="flex-1 min-w-0">
-      {/* Line 1: status chip + name + time. The chip is the ONLY status
-          carrier now that the gutter capsule is gone. */}
-      <div className={`flex items-center ${TITLE_ROW_GAP_CLASS}`} data-testid="session-card-title-row">
-        <SessionStatusChip
-          variant={isMobile ? "mobile" : "desktop"}
-          sessionId={session.id}
-          baseTitle={`${sourceLabels[session.source] ?? session.source} — ${session.status}`}
-          colorClass={iconStatusColor}
-          statusShape={statusShape}
-          isSelected={isSelected}
-          historyPhase={historyPhase}
-          historyStartedAt={historyStartedAt}
-        >
-          <Icon path={sourceIcons[session.source] ?? mdiConsoleLine} size={0.45} />
-          <StatusShapeBadge shape={statusShape} colorClass={iconStatusColor} />
-        </SessionStatusChip>
-        {isRenaming ? (
-          <InlineRenameInput
-            currentName={getSessionDisplayName(session)}
-            onConfirm={handleConfirmRename}
-            onCancel={() => setIsRenaming(false)}
-            className="flex-1"
-          />
-        ) : (
-          <span
-            className={`${compact ? "session-nav-card-title text-[12.5px] font-normal" : "text-[13px] font-medium truncate"} flex-1 min-w-0 ${canRename ? "cursor-text" : ""}`}
-            title={getSessionDisplayName(session)}
-            onDoubleClick={(e) => {
-              if (canRename) {
-                e.stopPropagation();
-                setIsRenaming(true);
-              }
-            }}
-          >
-            {getSessionDisplayName(session)}
-          </span>
-        )}
-        {/* Workspace membership is DIRECTORY-scoped, so the add-to-workspace
-            affordance left this card — rendering it per session produced N
-            identical buttons with one effect. It now lives once, in the owning
-            folder's actions menu. See change: add-folder-actions-menu (D1). */}
-        {/* Missing-folder pill: independent of git; the name shrinks before it.
-            See change: compact-session-card-header. */}
-        <CwdGonePill session={session} />
-        {compact && (
-          <span
-            className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--text-secondary)]"
-            data-testid={`session-row-billing-${session.id}`}
-          >
-            <SessionBillingCost sessionId={session.id} status={session.status} />
-          </span>
-        )}
-        <span
-          className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--text-tertiary)]"
-          title={i18nT("session.startedAtTime", { time: new Date(session.startedAt).toLocaleString() }, "Started {time}")}
-        >
-          {formatRelativeTime(now - selectBadgeTimestamp(session))}
-        </span>
-        {compact && (
-          <button
-            type="button"
-            className="session-nav-card-details-toggle focus-ring shrink-0 inline-flex items-center justify-center rounded p-0.5 text-[var(--text-tertiary)]"
-            aria-expanded={detailsExpanded}
-            aria-controls={`session-card-details-${session.id} session-card-extensions-${session.id}`}
-            aria-label={i18nT("sessionList.sessionDetails", undefined, "Details")}
-            title={i18nT("sessionList.sessionDetails", undefined, "Details")}
-            data-testid={`session-card-details-toggle-${session.id}`}
-            onClick={(e) => { e.stopPropagation(); setDetailsExpanded((open) => !open); }}
-          >
-            <Icon path={detailsExpanded ? mdiChevronDown : mdiChevronRight} size={0.5} />
-          </button>
-        )}
-        {/* Archive button (archive-sessions-lazy-load). Replaces the removed
-            hide/unhide pair: shown on ended and idle-alive cards, NEVER while
-            running (streaming or a tool in flight). Ended → immediate;
-            idle-alive → confirm (archiving ends the pi process). */}
-        {!compact && canArchive && (
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              if (session.status === "ended") onArchive(session.id);
-              else setArchiveConfirmOpen(true);
-            }}
-            className="session-nav-card-inline-action focus-ring inline-flex items-center justify-center min-h-[44px] min-w-[44px] sm:min-h-[24px] sm:min-w-[24px] rounded flex-shrink-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-            title={i18nT("session.archiveSession", undefined, "Archive session")}
-            data-testid="session-archive-btn"
-          >
-            <Icon path={mdiArchiveOutline} size={0.45} />
-          </button>
-        )}
-        {!compact && isAlive && onShutdown && (
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              if (session.closing) return;
-              if (session.status === "streaming") {
-                if (!window.confirm(i18nT("session.exitWhileRunningConfirm", undefined, "Session is currently running. Exit anyway?"))) return;
-              }
-              onShutdown(session.id);
-            }}
-            disabled={session.closing}
-            className="session-nav-card-inline-action focus-ring inline-flex items-center justify-center min-h-[44px] min-w-[44px] sm:min-h-[24px] sm:min-w-[24px] rounded flex-shrink-0 text-[var(--text-secondary)] hover:bg-[var(--tint-red-bg)] hover:text-[var(--tint-red-fg)] disabled:cursor-default disabled:hover:bg-transparent disabled:hover:text-[var(--text-muted)]"
-            title={session.closing ? i18nT("session.closing", undefined, "Closing…") : i18nT("session.exitPiSession", undefined, "Exit pi session")}
-            data-testid="session-close-btn"
-          >
-            <Icon path={session.closing ? mdiLoading : mdiClose} size={0.5} className={session.closing ? "animate-spin" : undefined} />
-          </button>
-        )}
-      </div>
-
-      {/* Header rows 2–4 share ONE text column (the session name's left edge):
-          status → git → meta. An empty row is not rendered. The Resume / Fork /
-          +Session / +Worktree chips live in the session actions menu.
-          See changes: add-session-actions-flyout, compact-session-card-header. */}
+      {name}
+    </span>
+  );
+  const age = (
+    <span
+      className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--text-tertiary)]"
+      title={i18nT("session.startedAtTime", { time: new Date(session.startedAt).toLocaleString() }, "Started {time}")}
+    >
+      {formatRelativeTime(now - selectBadgeTimestamp(session))}
+    </span>
+  );
+  const details = (
+    <>
       {(() => {
         const activityNode = activityContent(session, retryAttempt, hasWidgetBarPrompt);
         const pressure = hostPressureLevel(session, hostNow);
-        const isPassiveIdle =
-          compact &&
-          (session.status === "idle" || session.status === "active") &&
-          !session.currentTool &&
-          retryAttempt === undefined &&
-          !session.awaitingFileAccess;
-        const compactActivity = isPassiveIdle ? null : activityNode;
-        const showCompactError =
-          compact &&
-          hasError &&
-          !isRetrying &&
-          !session.awaitingFileAccess &&
-          session.currentTool !== "ask_user";
-        if (compactActivity == null && pressure == null && !showCompactError) return null;
+        const showError = sidebarRow && hasError && !isRetrying && !isChatRoutedAskUser(session, hasWidgetBarPrompt);
+        if (activityNode == null && pressure == null && !showError) return null;
         return (
           // Status row: the activity container is the shrink victim so a long
           // `currentTool` ellipsizes instead of pushing the pressure pill out.
           <div className={`${SESSION_TEXT_COLUMN_CLASS} flex items-center mt-0.5 text-[11px] gap-2`} data-testid="session-card-status-row">
             <div className="flex-auto min-w-0 flex items-center gap-2" data-testid="session-card-meta">
-              {showCompactError
+              {showError
                 ? <span className="text-[var(--severity-error-fg)]">{i18nT("common.error", undefined, "Error")}</span>
-                : compactActivity}
+                : activityNode}
             </div>
             <HostPressureIndicator session={session} now={hostNow} />
           </div>
         );
       })()}
 
-      {compact && (
-        <div className={`${SESSION_TEXT_COLUMN_CLASS} session-nav-card-identities flex flex-wrap items-center gap-1 empty:hidden`}>
+      {sidebarRow && (
+        <div className={`${SESSION_TEXT_COLUMN_CLASS} flex flex-wrap items-center gap-1 empty:hidden`}>
+          <CwdGonePill session={session} />
           <MovedBadge session={session} />
           <OriginDeviceChip session={session} />
           <DriverChip session={session} />
@@ -1584,22 +1449,6 @@ export function SessionCard({
       )}
       {researchMembership.error && <div className={SESSION_TEXT_COLUMN_CLASS}><ResWorkflowMembershipError error={researchMembership.error} /></div>}
       {session.piBelowFloor ? <div className="mt-1 px-1"><PiBelowFloorWarning session={session} /></div> : null}
-      {compact && !detailsExpanded && showOpenspec && (openspecReadiness?.state === "BROKEN" || openspecReadiness?.state === "STALE") && (
-        <button
-          type="button"
-          onClick={(e) => { e.stopPropagation(); setDetailsExpanded(true); }}
-          className="focus-ring mt-1 inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-[var(--severity-warning-fg)] bg-[var(--severity-warning-bg)]"
-          data-testid="session-openspec-attention"
-        >
-          <Icon path={mdiAlertOutline} size={0.5} />
-          OpenSpec · {i18nT("common.needsAttention", undefined, "Needs attention")}
-        </button>
-      )}
-
-      {/* Collapse the presentation, never the plugin lifetime or its data.
-          Two detail regions leave status badges and process safety visible. */}
-      <div id={`session-card-details-${session.id}`} data-testid={`session-card-details-${session.id}`} hidden={compact && !detailsExpanded} className="session-nav-card-details">
-
       {/* Git row: gate = the old GitInfo line's gate + the `git` section toggle. */}
       {showGit && (showGitInfo || !!session.gitWorktree) && !!session.gitBranch && <GitInfo session={session} />}
 
@@ -1618,10 +1467,10 @@ export function SessionCard({
                 {modelLabel}{session.thinkingLevel ? ` (${session.thinkingLevel})` : ""}
               </span>
             )}
-            {!compact && <MovedBadge session={session} />}
-            {!compact && <OriginDeviceChip session={session} />}
-            {!compact && <DriverChip session={session} />}
-            {!compact && <ResWorkflowMemberBadge membership={researchMembership.membership} />}
+            {!sidebarRow && <MovedBadge session={session} />}
+            {!sidebarRow && <OriginDeviceChip session={session} />}
+            {!sidebarRow && <DriverChip session={session} />}
+            {!sidebarRow && <ResWorkflowMemberBadge membership={researchMembership.membership} />}
             {(
               <span className="ml-auto flex w-full flex-shrink-0 items-center justify-end gap-2 text-[11px]">
                 {prefs.contextUsageBar && (
@@ -1632,7 +1481,7 @@ export function SessionCard({
                     compact
                   />
                 )}
-                {!compact && <span className="font-mono tabular-nums text-[var(--text-secondary)] flex-shrink-0"><SessionBillingCost sessionId={session.id} status={session.status} /></span>}
+                {!sidebarRow && <span className="font-mono tabular-nums text-[var(--text-secondary)] flex-shrink-0"><SessionBillingCost sessionId={session.id} status={session.status} /></span>}
               </span>
             )}
           </div>
@@ -1712,7 +1561,10 @@ export function SessionCard({
             {disabled && readiness && !showAttachmentTrace ? (
               <OpenSpecDisabledPanel
                 reason={readiness.reason ?? (readiness.state === "BROKEN" ? "cli-failed" : "missing-skills")}
-                onSeekToFolder={onSeekToFolderOpenSpec ? () => onSeekToFolderOpenSpec(session.cwd) : undefined}
+                onSeekToFolder={onSeekToFolderOpenSpec ? () => {
+                  setDetailsOpen(false);
+                  onSeekToFolderOpenSpec(session.cwd);
+                } : undefined}
                 onOpenSettings={onOpenOpenSpecSettings}
               />
             ) : (
@@ -1757,21 +1609,8 @@ export function SessionCard({
           <WorktreeCardSectionSlot folder={{ cwd: session.cwd }} />
         </div>
       )}
-      </div>
 
-      {showStatus && <div className="session-nav-badges"><BadgeSubcard session={session} isPluginVisible={badgePluginVisible} /></div>}
-
-      {compact && !detailsExpanded && (
-        <div className="session-nav-running-controls">
-          {showProcess && (inflightBashTools?.length ?? 0) > 0 && onAbortTool && (
-            <SessionActivityBar tools={[...(inflightBashTools ?? EMPTY_BASH_TOOLS)]} onAbort={onAbortTool} now={now} compact />
-          )}
-          <ProcessSafetyChip processes={processList} onKill={onKillProcess} onNavigateToSession={onSelect} />
-        </div>
-      )}
-
-      <div id={`session-card-extensions-${session.id}`} hidden={compact && !detailsExpanded} className="session-nav-card-details">
-
+      {showStatus && <BadgeSubcard session={session} isPluginVisible={badgePluginVisible} />}
       {/* PROCESS subcard — activity bar (in-flight bash toolCalls) +
           background processes drawer. Subcard hides only when BOTH the
           activity bar's inflight list and the drawer's process list are
@@ -1788,9 +1627,9 @@ export function SessionCard({
           onNavigateToSession={onSelect}
           reserveAtIdle={prefs.reserveProcessLineAtIdle}
         />
-      ) : !compact || detailsExpanded ? (
+      ) : (
         <ProcessSafetyChip processes={processList} onKill={onKillProcess} onNavigateToSession={onSelect} />
-      ) : null}
+      )}
 
       {/* FLOWS subcard — plugin slot only.
           Populated by flows-plugin's SessionFlowActionsClaim via the
@@ -1799,8 +1638,10 @@ export function SessionCard({
 
       {/* MEMORY subcard — plugin slot only */}
       {showMemory && <MemorySubcard session={session} />}
-      </div>
-
+    </>
+  );
+  const pluginActions = (
+    <>
       {/* Plugin slot: session-card-action-bar. The claims stay MOUNTED for the
           card's lifetime (their effects, subscriptions and the dialogs they own
           survive the menu closing), but their output never renders on the card:
@@ -1818,25 +1659,31 @@ export function SessionCard({
           </ActionListMenuContext.Provider>,
           pluginContainer,
         )}
-      </div>{/* end card content */}
-      </div>{/* end flex row */}
-      {/* Session actions trigger: a centred pill on the card's right edge,
-          mirroring the left drag bead. Last card child so it is last in Tab
-          order; the `pr-[18px]` gutter keeps its 24px hit box free of controls.
-          See change: move-session-actions-trigger-to-card-edge. */}
-      <SessionActionsMenu
-        session={session}
-        ctx={menuCtx}
-        open={menuOpen}
-        source={menuScope.state.source}
-        point={menuScope.state.point}
-        opener={menuScope.state.opener}
-        cardRef={cardElRef}
-        onOpenChange={setMenuOpen}
-        pluginContainer={pluginContainer}
-      />
+    </>
+  );
+  const menu = (
+    <SessionActionsMenu
+      session={session}
+      ctx={menuCtx}
+      open={menuOpen}
+      source={menuScope.state.source}
+      point={menuOpen ? menuScope.state.point : undefined}
+      opener={menuOpen ? menuScope.state.opener : undefined}
+      cardRef={cardElRef}
+      onOpenChange={setMenuOpen}
+      pluginContainer={pluginContainer}
+      showTrigger={!sidebarRow}
+    />
+  );
+  const dialogHost = (
+    <>
       {/* Idle-alive archive confirmation (ended archives without a dialog).
           Portalled by Dialog — placement in the tree is irrelevant. */}
+      {onSetTags && tagsOpen && (
+        <Dialog open onClose={() => setTagsOpen(false)} title={i18nT("sessionMenu.editTags", undefined, "Edit tags")} testId="session-tags-dialog">
+          <TagEditor inline tags={session.tags ?? []} allTags={allTags ?? []} onChange={onSetTags} />
+        </Dialog>
+      )}
       {dialog && (
       <Suspense fallback={null}>
       <LazySessionCardDialogs
@@ -1877,6 +1724,217 @@ export function SessionCard({
           testId="session-archive-confirm"
         />
       )}
+    </>
+  );
+
+  if (sidebarRow) {
+    const status = !isAlive ? "ended"
+      : hasError || historyPhase === "failed" ? "error"
+      : isChatRoutedAskUser(session, hasWidgetBarPrompt) || hasNotice || session.cwdMissing || session.piBelowFloor ? "attention"
+      : working || session.resuming || session.currentTool ? "running"
+      : "idle";
+    const statusLabels = {
+      ended: i18nT("sessionList.statusEnded", undefined, "Ended"),
+      error: i18nT("common.error", undefined, "Error"),
+      attention: i18nT("common.needsAttention", undefined, "Needs attention"),
+      running: i18nT("status.working", undefined, "Working"),
+      idle: i18nT("status.idle", undefined, "Idle"),
+    };
+    return (
+      <>
+        <li
+          ref={setCardEl}
+          {...longPress}
+          data-session-id={session.id}
+          data-session-card=""
+          data-testid="session-card-desktop"
+          data-density={density}
+          aria-current={isSelected ? "true" : undefined}
+          aria-haspopup="menu"
+          aria-keyshortcuts="Shift+F10"
+          tabIndex={0}
+          className={`session-nav-card ${isHidden || session.closing ? "opacity-50" : ""}`}
+          onClick={() => onSelect(session.id)}
+          onContextMenu={onCardContextMenu}
+          onKeyDown={(e) => {
+            if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+              e.preventDefault();
+              onSelect(session.id);
+              return;
+            }
+            onCardKeyDown(e);
+          }}
+        >
+          <span
+            {...dragHandleProps}
+            role={undefined}
+            tabIndex={undefined}
+            className={`session-nav-status ${dragHandleProps ? "cursor-grab active:cursor-grabbing" : ""}`}
+            data-testid={dragHandleProps ? "drag-handle-session" : undefined}
+            data-sidebar-drag-handle={dragHandleProps ? "" : undefined}
+          >
+            <SessionStatusChip
+              variant="mobile"
+              sessionId={session.id}
+              baseTitle={statusLabels[status]}
+              colorClass=""
+              statusShape={statusShape}
+              isSelected={isSelected}
+              historyPhase={historyPhase}
+              historyStartedAt={historyStartedAt}
+            >
+              <span className="session-nav-status-dot" data-status={status} role="img" aria-label={statusLabels[status]} />
+            </SessionStatusChip>
+          </span>
+          {title}
+          {age}
+        </li>
+        {menu}
+        {pluginActions}
+        <SidebarDetailsDialog
+          open={detailsOpen}
+          onClose={() => setDetailsOpen(false)}
+          title={name}
+          testId={`session-details-${session.id}`}
+        >
+          {details}
+        </SidebarDetailsDialog>
+        {dialogHost}
+      </>
+    );
+  }
+
+  return (
+    <li
+      ref={setCardEl}
+      data-session-id={session.id}
+      data-session-card=""
+      onClick={() => onSelect(session.id)}
+      onContextMenu={onCardContextMenu}
+      onKeyDown={onCardKeyDown}
+      /* `group/card` drives the hover-revealed drag bead. The `before:` tick is
+         the 9px connector from the folder's directory rail (drawn by
+         SessionList on the list container) into this card.
+         See change: session-card-directory-rail. */
+      className={`group/card relative isolate pl-1.5 pr-[18px] py-2 cursor-pointer rounded-xl shadow-[inset_0_1px_0_var(--elevation-rim),0_4px_8px_var(--shadow-card)] border hover:shadow-[inset_0_1px_0_var(--elevation-rim),0_6px_12px_var(--shadow-card)] hover:-translate-y-0.5 transition-all duration-200 before:content-[''] before:absolute before:-left-[11px] before:top-[19px] before:w-[9px] before:h-0.5 before:rounded-full before:bg-[var(--rail-directory)] ${
+        isSelected
+          ? "border-[var(--tint-blue-border)] bg-[var(--bg-primary)] ring-1 ring-[var(--tint-blue-border)] card-selected-ring"
+          : "border-[var(--border-subtle)] bg-[var(--bg-primary)]"
+      } ${isHidden ? "opacity-40" : ""} ${session.closing ? "opacity-50" : ""} ${pulseClass}`}
+      data-testid="session-card-desktop"
+      data-density="comfortable"
+      aria-current={isSelected ? "true" : undefined}
+    >
+      {/* Static `.card-glow-mask` wrappers carve the card interior out so the
+          rotating glow shows only OUTSIDE the edge (no wash over content).
+          See change: fix-selected-card-light-wash. */}
+      {isSelected ? (
+        <div className="card-glow-mask card-glow-mask-outer" aria-hidden="true">
+          <div className="card-glow-fx card-glow-fx-outer" />
+        </div>
+      ) : null}
+      {isSelected ? (
+        <div className="card-glow-mask" aria-hidden="true">
+          <div className="card-glow-fx" />
+        </div>
+      ) : null}
+      {stripeFxClass ? <div className={`card-stripes-fx ${stripeFxClass}`} aria-hidden="true" /> : null}
+      {isSelected ? <div className="card-ring-fx" aria-hidden="true" /> : null}
+      {/* Drag bead: an opaque 15x26 pill parked in the directory-rail band to
+          the LEFT of the card, revealed on card hover. Opaque `--bg-primary`
+          + border MASKS the 2px rail behind it, so the grip dots never mush
+          into the line. Replaces the deleted 20px status gutter as the drag
+          zone — keeps `drag-handle-session` for session-drag-reorder tests.
+          See change: session-card-directory-rail. */}
+      {dragHandleProps && !isMobile && (
+        <span
+          {...dragHandleProps}
+          // `card-drag-bead` re-asserts position:absolute AFTER
+          // `.card-selected-ring > *` (index.css) forces relative on every
+          // direct child of a SELECTED card — without it the bead falls into
+          // normal flow and the selected card grows a blank 26px band.
+          className="card-drag-bead absolute -left-[19px] top-1/2 -translate-y-1/2 z-20 flex items-center justify-center w-[15px] h-[26px] rounded-lg bg-[var(--bg-primary)] border border-[var(--border-subtle)] opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 transition-opacity cursor-grab active:cursor-grabbing hover:bg-[var(--bg-tertiary)]"
+          onClick={(e) => e.stopPropagation()}
+          title={i18nT("session.dragToReorder", undefined, "Drag to reorder")}
+          data-testid="drag-handle-session"
+        >
+          {/* Exact 7x13 canvas so flex centering centers the GLYPH. A 3px seed
+              dot + box-shadow would center the seed, not the 6-dot cluster. */}
+          <svg viewBox="0 0 7 13" width="7" height="13" fill="var(--grip-dot)" aria-hidden="true">
+            <circle cx="1.5" cy="1.5" r="1.5" /><circle cx="1.5" cy="6.5" r="1.5" /><circle cx="1.5" cy="11.5" r="1.5" />
+            <circle cx="5.5" cy="1.5" r="1.5" /><circle cx="5.5" cy="6.5" r="1.5" /><circle cx="5.5" cy="11.5" r="1.5" />
+          </svg>
+        </span>
+      )}
+      <div className="flex gap-1.5">
+        <div className="flex-1 min-w-0">
+      <div className={`flex items-center ${TITLE_ROW_GAP_CLASS}`} data-testid="session-card-title-row">
+        <SessionStatusChip
+          variant={isMobile ? "mobile" : "desktop"}
+          sessionId={session.id}
+          baseTitle={`${sourceLabels[session.source] ?? session.source} — ${session.status}`}
+          colorClass={iconStatusColor}
+          statusShape={statusShape}
+          isSelected={isSelected}
+          historyPhase={historyPhase}
+          historyStartedAt={historyStartedAt}
+        >
+          <Icon path={sourceIcons[session.source] ?? mdiConsoleLine} size={0.45} />
+          <StatusShapeBadge shape={statusShape} colorClass={iconStatusColor} />
+        </SessionStatusChip>
+        {title}
+        {/* Workspace membership is DIRECTORY-scoped, so the add-to-workspace
+            affordance left this card — rendering it per session produced N
+            identical buttons with one effect. It now lives once, in the owning
+            folder's actions menu. See change: add-folder-actions-menu (D1). */}
+        {/* Missing-folder pill: independent of git; the name shrinks before it.
+            See change: compact-session-card-header. */}
+        <CwdGonePill session={session} />
+        {age}
+        {/* Archive button (archive-sessions-lazy-load). Replaces the removed
+            hide/unhide pair: shown on ended and idle-alive cards, NEVER while
+            running (streaming or a tool in flight). Ended → immediate;
+            idle-alive → confirm (archiving ends the pi process). */}
+        {canArchive && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              if (session.status === "ended") onArchive(session.id);
+              else setArchiveConfirmOpen(true);
+            }}
+            className="focus-ring inline-flex items-center justify-center min-h-[44px] min-w-[44px] sm:min-h-[24px] sm:min-w-[24px] rounded flex-shrink-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            title={i18nT("session.archiveSession", undefined, "Archive session")}
+            data-testid="session-archive-btn"
+          >
+            <Icon path={mdiArchiveOutline} size={0.45} />
+          </button>
+        )}
+        {isAlive && onShutdown && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              if (session.closing) return;
+              if (session.status === "streaming") {
+                if (!window.confirm(i18nT("session.exitWhileRunningConfirm", undefined, "Session is currently running. Exit anyway?"))) return;
+              }
+              onShutdown(session.id);
+            }}
+            disabled={session.closing}
+            className="focus-ring inline-flex items-center justify-center min-h-[44px] min-w-[44px] sm:min-h-[24px] sm:min-w-[24px] rounded flex-shrink-0 text-[var(--text-secondary)] hover:bg-[var(--tint-red-bg)] hover:text-[var(--tint-red-fg)] disabled:cursor-default disabled:hover:bg-transparent disabled:hover:text-[var(--text-muted)]"
+            title={session.closing ? i18nT("session.closing", undefined, "Closing…") : i18nT("session.exitPiSession", undefined, "Exit pi session")}
+            data-testid="session-close-btn"
+          >
+            <Icon path={session.closing ? mdiLoading : mdiClose} size={0.5} className={session.closing ? "animate-spin" : undefined} />
+          </button>
+        )}
+      </div>
+
+          {details}
+          {pluginActions}
+        </div>
+      </div>
+      {menu}
+      {dialogHost}
     </li>
   );
 }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createResearchServices, ResearchSessionError } from '../index.mjs';
+import { createResearchServices, createResearchDispatchStore, createResearchCommunicationStore, ResearchSessionError } from '../index.mjs';
 
 function fixture(t) {
   // Process launches are synthetic. Exercise admission against a fixed host
@@ -17,6 +17,7 @@ function fixture(t) {
   const rows = [{ id: 'lead', cwd: scope.cwd, status: 'idle', principalOwner: principal,
     resWorkflow: { canonicalCwd: scope.cwd, joinedAt: new Date().toISOString(), via: 'manual' } }];
   const refs = new Map(), prompts = new Map(), notifications = [];
+  const spawnOptions = [];
   let launches = 0, preflights = 0, acknowledgements, unsubscribed = 0, spawnOutcome = 'registered';
   const access = { ...scope, write: true, revalidate: async () => {}, canReadHistory: async row => row.cwd === scope.cwd };
   const deps = {
@@ -28,6 +29,7 @@ function fixture(t) {
     verifyParent: async ({ parent }) => ({ ...scope, cwd: parent.cwd }),
     accessFor: async () => access,
     connection: async () => ({ adopted: true }),
+    readResearchScope: async ({ cwd, ownerKey }) => cwd === scope.cwd && ownerKey === scope.ownerKey ? scope : null,
     joinParticipant: async (_access, id) => {
       rows.find(row => row.id === id).resWorkflow = { canonicalCwd: scope.cwd, via: 'manual' };
     },
@@ -36,7 +38,9 @@ function fixture(t) {
     pendingPluginRefRegistry: { file(token, value) { refs.set(token, value); return true; }, remove: token => refs.delete(token) },
     pendingPrincipalOwnerRegistry: { file: () => true, remove() {} },
     initialPrompts: { enqueue(_cwd, value, token) { prompts.set(token, value); return true; }, remove: (_cwd, token) => prompts.delete(token) },
-    spawn: async (cwd, { spawnToken }) => {
+    spawn: async (cwd, options) => {
+      const { spawnToken } = options;
+      spawnOptions.push(options);
       const id = 'worker-' + ++launches;
       if (spawnOutcome === 'unknown') throw new Error('synthetic process response lost');
       if (spawnOutcome === 'pending') return { success: true, spawnToken };
@@ -52,7 +56,7 @@ function fixture(t) {
   let services = createResearchServices(deps);
   t.after(() => services.dispose());
   const f = {
-    scope, principal, access, deps, rows, notifications, prompts,
+    scope, principal, access, deps, rows, notifications, prompts, spawnOptions,
     services: () => services,
     launches: () => launches,
     preflights: () => preflights,
@@ -75,6 +79,127 @@ function fixture(t) {
 
 const tasks = ['one', 'two'].map(id => ({ id, role: 'research-worker', task: 'Synthetic bounded task ' + id,
   stage: '2-experiment', dependsOn: [] }));
+
+test('workflow peers exchange requests, broadcast to queued tasks, and pick up shared findings at launch', async t => {
+  const f = fixture(t);
+  const communication = (sessionId, body) => f.services().communication.handle({ body: { sessionId, ...body }, principal: f.principal });
+  await f.selectMain(4);
+  const direct = await f.services().sessions.create({ principal: f.principal, body: { parentSessionId: 'lead', role: 'theory',
+    task: 'Check the main derivation', stage: '1-idea', requestId: 'direct-theory' } });
+  const parentPlan = (await f.call({ sessionId: 'lead', action: 'plan', planId: 'outer', concurrency: 2, tasks })).plans[0];
+  const first = parentPlan.tasks[0].sessionId, second = parentPlan.tasks[1].sessionId;
+  const nested = (await f.call({ sessionId: first, action: 'plan', planId: 'inner', concurrency: 1,
+    tasks: [{ ...tasks[0], id: 'inner-live', role: 'review' }, { ...tasks[1], id: 'inner-queued', role: 'numerics' }] })).plans[0];
+  const [live, queued] = nested.tasks;
+  assert.equal(queued.status, 'queued');
+  assert.equal(f.spawnOptions[0].model, 'cliproxy/gpt-6.2-astra(xhigh)[1m]');
+  assert.equal(f.spawnOptions[3].model, 'cliproxy/gpt-6.2-sol(max)[1m]');
+  const roster = await f.call({ sessionId: second, action: 'status' });
+  assert.deepEqual(roster.peers.map(row => row.taskId), ['one']);
+  assert.ok(roster.crossPlanPeers.some(row => row.taskId === queued.id && row.planId === nested.id && row.state === 'queued'));
+  assert.ok(roster.crossPlanPeers.some(row => row.sessionId === direct.sessionId));
+  assert.ok((await communication(second, { action: 'status' })).crossPlanPeers.some(row => row.taskId === queued.id));
+  const leadNotice = await communication('lead', { action: 'send', to: 'all-peers', intent: 'correction', requestId: 'lead-notice', summary: 'Use the agreed notation.' });
+  assert.deepEqual([leadNotice.activeCount, leadNotice.queuedCount], [4, 1]);
+
+  for (let i = 0; i < 6; i++) {
+    const { message } = await communication(second, { action: 'send', kind: 'request', intent: 'verify', requestId: `request-${i}`,
+      to: live.sessionId, summary: 'Verify the reviewed units.' });
+    assert.equal(message.edgeKind, 'cross-plan-peer');
+    assert.equal(message.sourcePlanId, parentPlan.id);
+    assert.equal(message.targetPlanId, nested.id);
+    assert.equal(message.intent, 'verify');
+    const reply = await communication(live.sessionId, { action: 'reply', messageId: message.id, requestId: `answer-${i}`,
+      intent: 'correction', summary: 'The units agree.' });
+    assert.equal(reply.message.sourceTaskId, live.id);
+    assert.equal(reply.message.targetTaskId, 'two');
+  }
+  const directMemo = await communication(direct.sessionId, { action: 'send', to: second, crossPlan: true,
+    requestId: 'direct-memo', summary: 'The derivation uses the same units.' });
+  assert.equal(directMemo.message.sourceRole, 'theory');
+  assert.equal(directMemo.message.targetPlanId, parentPlan.id);
+  assert.equal(directMemo.message.sourcePlanId, null);
+
+  const finding = { action: 'publish_finding', requestId: 'finding-units', category: 'finding', title: 'Unit check',
+    summary: 'The reference units agree.', evidence: ['results/units.json'], tags: ['units'] };
+  const one = await communication(second, finding);
+  const two = await communication(second, finding);
+  assert.deepEqual(two.entry, one.entry);
+  const broadcast = { action: 'send', to: 'all-peers', kind: 'decision', intent: 'conclusion', requestId: 'team-units', summary: 'Use the verified units.' };
+  const fanout = await communication(second, broadcast);
+  assert.deepEqual([fanout.activeCount, fanout.queuedCount], [3, 1]);
+  assert.deepEqual(await communication(second, broadcast), fanout);
+  assert.equal((await communication(second, { action: 'pending' })).messages.some(row => row.summary === broadcast.summary), false);
+  const result = { action: 'report', requestId: 'report-inner', status: 'completed', summary: 'Independent verification passed.' };
+  await communication(live.sessionId, result);
+  const started = (await f.call({ sessionId: first, action: 'status' })).plans[0].tasks[1].sessionId;
+  assert.equal(f.spawnOptions[4].model, 'cliproxy/OC-deepseek-v4.1-flash[1m]');
+  const prompt = f.prompts.get(f.rows.find(row => row.id === started).researchSession.spawnToken);
+  assert.match(prompt, /Shared findings[\s\S]*Use the verified units\./);
+  assert.match(prompt, /Workflow peers:/);
+  assert.ok((await communication(started, { action: 'pending' })).messages.some(row => row.summary === broadcast.summary));
+  await f.restart();
+  const board = await communication(second, { action: 'blackboard' });
+  assert.equal(board.counts.total, 3);
+  assert.deepEqual(new Set(board.entries.map(row => row.source)), new Set(['explicit', 'report', 'decision']));
+  const snapshot = await f.services().collaboration.snapshot(f.access);
+  assert.deepEqual(snapshot.blackboard, { entries: board.entries, counts: board.counts, updatedAt: board.updatedAt });
+  assert.equal(snapshot.tenures[0].snapshots[direct.sessionId].modelTier, 'intelligence');
+});
+
+test('collaboration backfills scoped findings from legacy ledgers without rewriting them', async t => {
+  const f = fixture(t), at = '2026-11-24T01:00:00.000Z';
+  const reports = createResearchDispatchStore(path.join(f.deps.privateDir, 'dispatch'));
+  const communication = createResearchCommunicationStore(path.join(f.deps.privateDir, 'communication'));
+  const plan = { schema: 'pi-research-dispatch.v1', kind: 'plan', id: 'legacy-plan', ...f.scope, parentSessionId: 'lead', rootSessionId: 'lead',
+    status: 'completed', createdAt: at, updatedAt: at, concurrency: 1, tasks: [{ ...tasks[0], status: 'completed', sessionId: 'archived-worker',
+      finishedAt: at, summary: 'The baseline held on all three checks.', evidence: ['baseline.json'] }] };
+  reports.write(plan);
+  const decision = { schema: 'pi-research-communication.v1', id: 'legacy-decision', ...f.scope, from: 'archived-worker', to: 'lead',
+    kind: 'decision', createdAt: at, deliveredAt: at, summary: 'Keep the baseline as a control.', fingerprint: 'legacy-fingerprint' };
+  communication.write(decision);
+  for (const [key, value] of Object.entries({ cwd: '/foreign', ownerKey: 'foreign-owner', adoptionId: 'foreign-adoption', charterHash: 'foreign-charter' })) {
+    communication.write({ ...decision, id: `different-${key}`, [key]: value, summary: 'Different verified scope.' });
+  }
+  await f.restart();
+  const snapshot = await f.services().collaboration.snapshot(f.access);
+  assert.deepEqual(snapshot.blackboard.entries.map(row => row.id), ['legacy-decision', 'report:legacy-plan:one']);
+  assert.equal(snapshot.blackboard.counts.total, 2);
+  const response = await f.services().communication.handle({ principal: f.principal, body: { sessionId: 'lead', action: 'blackboard', limit: 1 } });
+  assert.equal(response.entries.length, 1);
+  assert.equal(response.counts.total, 2);
+  assert.equal(fs.readdirSync(path.join(f.deps.privateDir, 'blackboard'), { recursive: true }).some(name => name.endsWith('.json')), false);
+});
+
+test('a selected main can record a broadcast conclusion before its peers have launched', async t => {
+  const f = fixture(t);
+  await f.selectMain();
+  const body = { sessionId: 'lead', action: 'send', to: 'all-peers', kind: 'decision', requestId: 'early-conclusion',
+    summary: 'Start from the verified baseline.' };
+  const communication = () => f.services().communication.handle({ body, principal: f.principal });
+  assert.deepEqual((await communication()).messages, []);
+  await communication();
+  await f.restart();
+  const { blackboard } = await f.services().collaboration.snapshot(f.access);
+  assert.equal(blackboard.counts.conclusion, 1);
+  assert.equal(blackboard.entries[0].summary, body.summary);
+});
+
+test('a promoted collaborator broadcasts only to the current tenure', async t => {
+  const f = fixture(t);
+  await f.selectMain(2);
+  const old = (await f.call({ sessionId: 'lead', action: 'plan', planId: 'old-tenure', concurrency: 2, tasks })).plans[0];
+  const [promoted, oldPeer] = old.tasks.map(task => task.sessionId);
+  const before = await f.services().collaboration.snapshot(f.access);
+  await f.services().collaboration.mutate(f.access, { action: 'select-main', sessionId: promoted, expectedRevision: before.revision }, { principal: f.principal });
+  const current = (await f.call({ sessionId: promoted, action: 'plan', planId: 'new-tenure', concurrency: 1, tasks })).plans[0];
+  const broadcast = await f.services().communication.handle({ principal: f.principal, body: { sessionId: promoted, action: 'send', to: 'all-peers',
+    requestId: 'current-tenure-progress', intent: 'progress', summary: 'New tenure starting.' } });
+  assert.deepEqual(broadcast.messages.map(row => row.targetPlanId), [current.id, current.id]);
+  assert.ok(broadcast.messages.every(row => row.targetPlanId !== old.id));
+  const oldMailbox = await f.services().communication.handle({ principal: f.principal, body: { sessionId: oldPeer, action: 'pending' } });
+  assert.equal(oldMailbox.messages.length, 0);
+});
 
 for (const reportTool of ['dispatch', 'communication']) {
   test(`${reportTool} accepts a branch result after its unstarted nested plan was cancelled`, async t => {

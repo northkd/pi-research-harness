@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { projectDispatchContext, dispatchContextBytes, DISPATCH_CONTEXT_BYTES } from '../../../research-loop/src/dispatch-context.mjs';
-import { createResearchDispatchClient, registerWorkbenchDispatchTool } from '../../../research-loop/src/workbench-dispatch-tool.mjs';
+import { projectDispatchContext, dispatchContextBytes, DISPATCH_CONTEXT_BYTES } from '../../../releases/harness-0.20-ee2e0e0/extensions/research-loop/src/dispatch-context.mjs';
+import { createResearchDispatchClient, registerWorkbenchDispatchTool } from '../../../releases/harness-0.20-ee2e0e0/extensions/research-loop/src/workbench-dispatch-tool.mjs';
 
 const at = '2026-11-23T12:00:00.000Z';
 function snapshot() {

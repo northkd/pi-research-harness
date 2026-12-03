@@ -14,13 +14,28 @@ const policyPath = path.resolve(here, '..', 'model-policy.json');
 const modelsPath = process.env.PI_MODELS_JSON ?? path.join(os.homedir(), '.pi', 'agent', 'models.json');
 
 const policy = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
-const registry = JSON.parse(fs.readFileSync(modelsPath, 'utf8')).providers ?? {};
+let registry;
+try {
+  registry = JSON.parse(fs.readFileSync(modelsPath, 'utf8'))?.providers ?? {};
+} catch {
+  // JSON parse errors can contain a fragment of the credential file.
+  console.error('Unable to read the Pi model registry');
+  process.exit(1);
+}
 const available = new Set();
 for (const [provider, value] of Object.entries(registry)) {
   for (const model of value?.models ?? []) available.add(`${provider}/${model.id}`);
 }
 
 const errors = [];
+const routerModels = policy.router?.models;
+if (policy.router?.schema !== 'pi-research-router-policy.v1' || !Array.isArray(routerModels) || !routerModels.length) {
+  errors.push('router: missing or invalid model policy');
+} else {
+  for (const model of routerModels) {
+    if (!available.has(model)) errors.push(`router: unregistered model ${model}`);
+  }
+}
 const tierModels = (tier) => new Set([
   ...(policy.tiers[tier]?.models ?? []),
   ...(policy.tiers[tier]?.fallbackChain ?? []),
@@ -49,6 +64,7 @@ const result = {
   policyPath,
   modelsPath,
   availableCount: available.size,
+  router: routerModels ?? [],
   heavy: policy.tiers?.heavy?.models ?? [],
   light: policy.tiers?.light?.models ?? [],
   ok: errors.length === 0,

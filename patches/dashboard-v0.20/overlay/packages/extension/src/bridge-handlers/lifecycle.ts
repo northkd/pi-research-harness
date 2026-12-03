@@ -40,6 +40,7 @@ import { loadServerPins, notePinEndpoint, serverPinsPath } from "../server-pin-s
 import { branchFingerprint, handleSessionChange as _handleSessionChange, consumeSpawnToken, filterByEnabledModels, isLive } from "../session-sync.js";
 import { detectSessionSource } from "../source-detector.js";
 import { consumePendingReloadOnSessionStart, releaseBridgeOwnerOnShutdown, reloadCompletedFeedback } from "../terminal-reload.js";
+import { registerTodoWriteTool } from "../todo-write-tool.js";
 import { refreshUiModules, subscribeUiInvalidate } from "../ui-modules.js";
 import { runUiSafely } from "../ui-stale-guard.js";
 import { sendShutdownUsageThenUnregister, type UsageDrain } from "../usage-drain.js";
@@ -309,6 +310,7 @@ export function registerSessionStart(inst: BridgeInstance): void {
     // UI intent; the server observes the forwarded tool call and drives the
     // canvas. Runtime registration for the same conflict-avoidance reason.
     registerCanvasTool(pi);
+    registerTodoWriteTool(pi);
 
     // Register the agent-facing role/model tools (list_models, list_roles,
     // update_roles). list_models reads the in-process session registry via a

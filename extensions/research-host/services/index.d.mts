@@ -59,6 +59,7 @@ export function createResearchServices(options: object): {
     listForScope?(scope: { cwd: string; ownerKey: string; limit?: number }): unknown[];
   };
   sessions: { create(input: ResearchServiceRequest): Promise<unknown> };
+  router: { handle(input: ResearchServiceRequest): Promise<{ status: 'ok'; decisionId: string }> };
   tick(): Promise<unknown>;
   dispose(): void;
 };

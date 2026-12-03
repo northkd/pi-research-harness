@@ -133,7 +133,7 @@ describe("visible research execution controls", () => {
     expect(sentText).toContain("先 Plan 后 Work");
     expect(sentText).toContain("research_dispatch");
     expect(sentText).toContain("拆分三项独立验证，交给子 agent 执行并核对结论。");
-    expect(screen.getByTestId("research-main-plan-progress").textContent).toContain("先 Plan 后 Work");
+    expect(screen.getByTestId("research-main-plan-progress").textContent).toContain("等待制定计划");
     expect(screen.getByTestId("research-main-agent-feedback").textContent).toContain("研究主会话 B");
   });
 

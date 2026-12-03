@@ -3,9 +3,13 @@ import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SplitWorkspaceProvider, useSplitWorkspace, type SplitWorkspaceContextValue } from "../split/SplitWorkspaceContext.js";
 import { SplitWorkspace } from "../split/SplitWorkspace.js";
+import { SessionSplitView } from "../split/SessionSplitView.js";
 import { WorkspaceNavigation, WorkspaceTools } from "../split/WorkspaceNavigation.js";
 import { loadEditorPaneState } from "../../lib/layout/editor-pane-state.js";
 import { loadSplitState } from "../../lib/layout/split-state.js";
+
+vi.mock("../editor-pane/EditorPane.js", () => ({ EditorPane: () => <div>Editor</div> }));
+vi.mock("../../hooks/useCanvasTier.js", () => ({ useCanvasTier: () => "desktop" }));
 
 let workspace: SplitWorkspaceContextValue;
 function Probe() {
@@ -96,6 +100,18 @@ describe("task-oriented workspace navigation", () => {
 });
 
 describe("workspace keep-mounted mode", () => {
+  it("omits the bottom tools in session chat and split mode", () => {
+    render(<SplitWorkspaceProvider sessionId="s1" cwd="/project" orientation="h">
+      <SessionSplitView chat={<div>Conversation</div>} /><Probe />
+    </SplitWorkspaceProvider>);
+    expect(screen.getByText("Conversation")).toBeTruthy();
+    expect(screen.queryByTestId("workspace-tools")).toBeNull();
+    act(() => workspace.setMode("split"));
+    expect(screen.getByText("Editor")).toBeTruthy();
+    expect(screen.queryByTestId("workspace-tools")).toBeNull();
+    expect(screen.queryByText(/Research log|研究日志/)).toBeNull();
+  });
+
   it("preserves both draft trees across chat, full and tablet views", () => {
     const mounts = { chat: 0, editor: 0 };
     function Draft({ name }: { name: "chat" | "editor" }) {

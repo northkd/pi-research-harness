@@ -9,7 +9,8 @@ import { CHAT_CUE_CLASS, CHAT_ENTER_CLASS, useCompletionCue, useToolEntering } f
 import type { ChatImage } from "../../lib/chat/event-reducer.js";
 import { TRUNCATION_MARKER_PREFIX } from "../../lib/chat/event-reducer.js";
 import type { NestedCallState } from "../../lib/chat/nested-tool-calls.js";
-import { getSummary } from "../../lib/chat/tool-summary.js";
+import { isPlanTool } from "../../lib/chat/session-plan.js";
+import { getSummary, getToolIcon } from "../../lib/chat/tool-summary.js";
 import { t as i18nT } from "../../lib/i18n/i18n.js";
 import { ErrorBoundary } from "../primitives/ErrorBoundary.js";
 import { ElapsedBadge } from "../session/ElapsedBadge.js";
@@ -116,7 +117,19 @@ const statusIcons: Record<string, ReactNode> = {
   elided: <Icon path={mdiMinusCircleOutline} size={0.55} />,
 };
 
-export function ToolCallStep({ toolName, toolCallId, args, status, result, images, context, startedAt, duration, toolDetails, showResultBody = true, revealError = false, hideStatusIcon = false, onAbort, onForceKill, stopController, nested, nestedComplete, enterSuppressed = false }: Props) {
+export function ToolCallStep(props: Props) {
+  const { toolName, toolCallId, args, status, toolDetails, hideStatusIcon } = props;
+  if (!isPlanTool(toolName)) return <ExpandableToolCallStep {...props} />;
+  const failed = status === "error" || toolDetails?.ok === false;
+  return (
+    <div data-tool-call-id={toolCallId} className={`mx-4 flex items-center gap-1.5 py-0.5 text-xs ${failed ? "text-[var(--severity-error-fg)]" : "text-[var(--text-secondary)]"}`}>
+      {!hideStatusIcon && <Icon path={failed ? mdiAlertCircle : getToolIcon(toolName)} size={0.55} aria-hidden="true" />}
+      <span>{failed ? "计划更新失败" : getSummary(toolName, args)}</span>
+    </div>
+  );
+}
+
+function ExpandableToolCallStep({ toolName, toolCallId, args, status, result, images, context, startedAt, duration, toolDetails, showResultBody = true, revealError = false, hideStatusIcon = false, onAbort, onForceKill, stopController, nested, nestedComplete, enterSuppressed = false }: Props) {
   const isMobile = useMobile();
   // Live-arrival entry + in-instance completion cue (both inert unless ChatView
   // supplies a ChatMotionContext). See change: add-fluid-chat-motion.

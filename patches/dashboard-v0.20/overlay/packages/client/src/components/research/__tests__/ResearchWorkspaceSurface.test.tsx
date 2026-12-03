@@ -3,8 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ResearchPipelinePage } from "../ResearchPipelinePage.js";
 import { ResearchPersistentDrawer } from "../ResearchWorkspaceSummary.js";
 import { ResearchMainPlanProgress } from "../ResearchPlanProgressBar.js";
+import { ResearchTabViewer } from "../ResearchTabViewer.js";
 import { summarizePlansForScope } from "../research-plan-topology.js";
+import { SplitWorkspaceProvider, useSplitWorkspace } from "../../split/SplitWorkspaceContext.js";
 import type { ResearchWorkbenchObservation } from "@blackbelt-technology/pi-dashboard-shared/research-workbench.js";
+import type { RouterDecisionRecord } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import type { CollaborationSnapshot } from "../use-research-collaboration.js";
 
 const { liveState } = vi.hoisted(() => ({ liveState: {
@@ -14,7 +17,11 @@ const { liveState } = vi.hoisted(() => ({ liveState: {
   observationStatus: "unavailable", observationError: null, socket: null as EventTarget | null,
 } }));
 vi.mock("../use-research-loop-live.js", () => ({ useResearchLoopLive: () => liveState }));
-vi.mock("@blackbelt-technology/dashboard-plugin-runtime", () => ({ useSessionSubagents: () => new Map(), randomUuid: () => "test-request", usePluginSocket: () => liveState.socket, useShellConnectionStatus: () => "connected" }));
+vi.mock("@blackbelt-technology/dashboard-plugin-runtime", async importOriginal => ({
+  ...await importOriginal<typeof import("@blackbelt-technology/dashboard-plugin-runtime")>(),
+  useSessionSubagents: () => new Map(), randomUuid: () => "test-request",
+  usePluginSocket: () => liveState.socket, useShellConnectionStatus: () => "connected",
+}));
 
 const response = (value: unknown) => new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
 const emptyCollaboration = (cwd = "/test/project"): CollaborationSnapshot => ({
@@ -22,6 +29,11 @@ const emptyCollaboration = (cwd = "/test/project"): CollaborationSnapshot => ({
   currentTenureId: null, currentMainSessionId: null, tenures: [], plans: [], nativeQueue: [],
   limits: { maxMultiAgents: 4, maxSubagents: 3 }, limitMaximums: { maxMultiAgents: 8, maxSubagents: 32 },
 });
+
+function openPlanMenu(board: ReturnType<typeof within>) {
+  fireEvent.click(board.getByTestId("research-flow-plan-trigger"));
+  return within(board.getByRole("region", { name: "轮次和任务" }));
+}
 
 beforeEach(() => {
   window.localStorage.clear(); liveState.workbench = null; liveState.socket = null; liveState.observationStatus = "unavailable";
@@ -33,16 +45,116 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("research workspace surfaces", () => {
+  it("threads routing, shared evidence and model tiers from collaboration snapshots to the Classic workspace", async () => {
+    const state = emptyCollaboration();
+    const decidedAt = "2026-12-02T04:00:00.000Z";
+    const decision: RouterDecisionRecord = {
+      schema: "pi-research-router.v1", decisionId: "route-1", sessionId: "main", decidedAt,
+      routerModelObserved: "cliproxy/sqface-deepseek-flash", routerModelRequested: "cliproxy/OC-deepseek-v4.1-flash",
+      providerChannel: "sqface", route: "research_dispatch", topology: "open_collaboration", reason: "两组分别复核实验数据",
+      fallbackUsed: true, latencyMs: 580, attempts: [
+        { model: "cliproxy/OC-deepseek-v4.1-flash", channel: "oc", ok: false, status: 503, latencyMs: 290, error: "http-error" },
+        { model: "cliproxy/sqface-deepseek-flash", channel: "sqface", ok: true, status: 200, latencyMs: 290 },
+      ],
+      restrictions: { noDelegate: false, readOnly: false, exportLimited: false, scope: "none",
+        resume: { delegation: false, readOnly: false, export: false } },
+      requirePlanGate: true, autoApproveDispatch: false, encourageQueueing: true, confidence: 0.9, suggestedUnits: [],
+    };
+    state.currentTenureId = "current";
+    state.currentMainSessionId = "main";
+    state.tenures = [{ id: "current", ordinal: 1, mainSessionId: "main", status: "current", startedAt: "2026-12-02T03:00:00.000Z",
+      sessionIds: ["main", "worker"], snapshots: {
+        main: { title: "主控会话" },
+        worker: { role: "复核员", title: "复核实验数据", modelTier: "commander", requestedModel: "provider/requested-model", parentSessionId: "main" },
+      } }];
+    state.plans = [{ id: "plan", parentSessionId: "main", tenureId: "current", routerDecision: decision, tasks: [
+      { id: "verify", sessionId: "worker", role: "复核员", task: "复核实验数据", status: "running", stage: "2-experiment" },
+    ] }];
+    state.routerState = { latestDecision: decision, recentDecisions: [decision], policyModels: [], activeChannel: "sqface", totalDecisions: 1 };
+    state.blackboard = {
+      entries: [{ id: "result", category: "conclusion", title: "对照结果一致", summary: "两次运行的误差在阈值内。",
+        evidence: ["results/check.md"], tags: [], authorSessionId: "worker", authorRole: "复核员", source: "report",
+        planId: "plan", taskId: "verify", createdAt: decidedAt, updatedAt: decidedAt }],
+      counts: { total: 1, conclusion: 1, finding: 0, deadEnd: 0, artifact: 0, openQuestion: 0 }, updatedAt: decidedAt,
+    };
+    vi.stubGlobal("fetch", vi.fn(async url => response(String(url).includes("/collaboration") ? state : { data: [] })));
+    const open = vi.fn();
+    render(<ResearchPipelinePage cwd={state.cwd} surface="agents" onOpenArtifact={open} />);
+    const board = await screen.findByTestId("research-flow-board");
+    fireEvent.click(within(board).getByRole("tab", { name: "黑板 1" }));
+    fireEvent.click(within(board).getByRole("button", { name: "check.md" }));
+    expect(open).toHaveBeenCalledWith("results/check.md");
+    fireEvent.click(within(board).getByRole("tab", { name: "拓扑" }));
+    fireEvent.click(within(board).getByRole("button", { name: "旁观路由小模型" }));
+    const route = within(board).getByRole("dialog", { name: "旁观路由小模型" });
+    expect(route.textContent).toContain("两组分别复核实验数据");
+    expect(within(route).getByText("查看尝试 (2)")).toBeTruthy();
+    fireEvent.keyDown(route, { key: "Escape" });
+    fireEvent.click(within(board).getByRole("button", { name: "Plan1.1 · 复核实验数据" }));
+    const configuration = within(board).getByRole("dialog", { name: "复核实验数据" });
+    expect(configuration.textContent).toContain("请求模型");
+    expect(configuration.textContent).toContain("provider/requested-model");
+    expect(within(configuration).getByText("两次运行的误差在阈值内。")).toBeTruthy();
+  });
+
+  it("inherits live costs, opens evidence in the editor tab, and jumps through the split workspace", async () => {
+    const state = emptyCollaboration();
+    state.currentTenureId = "current";
+    state.currentMainSessionId = "main";
+    state.tenures = [{ id: "current", ordinal: 1, mainSessionId: "main", status: "current", startedAt: "2026-12-02T03:00:00Z",
+      sessionIds: ["main", "worker"], snapshots: { main: { title: "研究主会话" }, worker: { title: "项目｜核验报告" } } }];
+    state.plans = [{ id: "plan", parentSessionId: "main", tenureId: "current", tasks: [
+      { id: "verify", sessionId: "worker", role: "review", task: "核验报告", status: "completed", evidence: ["results/check.md"] },
+    ] }];
+    vi.stubGlobal("fetch", vi.fn(async url => response(String(url).includes("/collaboration") ? state : { data: [] })));
+    const select = vi.fn();
+    function TestEditor() {
+      const { openResearch, paneState, split } = useSplitWorkspace();
+      return <>
+        <button type="button" onClick={() => openResearch("agents")}>打开协作</button>
+        <output data-testid="active-editor-file">{paneState.openFiles[paneState.activeIndex]?.path}</output>
+        <output data-testid="split-mode">{split.mode}</output>
+        <ResearchTabViewer cwd={state.cwd} path="research:" kind="text" mimeType="text/plain" size={0} />
+      </>;
+    }
+    const workspace = (cost: number) => <SplitWorkspaceProvider cwd={state.cwd} sessionId="shell" orientation="h"
+      sessionCosts={{ main: 64.93, worker: cost }} onSelectSession={select}>
+      <SplitWorkspaceProvider cwd={state.cwd} sessionId="main" orientation="h" defaultMode="full">
+        <TestEditor />
+      </SplitWorkspaceProvider>
+    </SplitWorkspaceProvider>;
+    const editor = render(workspace(2.87));
+    fireEvent.click(screen.getByRole("button", { name: "打开协作" }));
+    const board = within(await screen.findByTestId("research-flow-board"));
+    const mainCard = within(board.getByRole("button", { name: "Plan1 · 主控 · 研究主会话" }).closest("article")!);
+    expect(mainCard.getByText("¥64.93")).toBeTruthy();
+    expect(board.getByText("¥2.87")).toBeTruthy();
+    editor.rerender(workspace(3.42));
+    expect(board.getByText("¥3.42")).toBeTruthy();
+    expect(board.queryByText("¥2.87")).toBeNull();
+    fireEvent.click(mainCard.getByRole("button", { name: "进入会话 ↗" }));
+    expect(select).toHaveBeenLastCalledWith("main");
+    expect(screen.getByTestId("split-mode").textContent).toBe("closed");
+    fireEvent.click(screen.getByRole("button", { name: "打开协作" }));
+    const task = () => board.getByRole("button", { name: "Plan1.1 · 核验报告" });
+    fireEvent.click(task());
+    fireEvent.click(within(board.getByRole("dialog")).getByRole("button", { name: "进入会话 ↗" }));
+    expect(select).toHaveBeenLastCalledWith("worker");
+    fireEvent.click(task());
+    fireEvent.click(board.getByRole("button", { name: "check.md" }));
+    expect(screen.getByTestId("active-editor-file").textContent).toBe("results/check.md");
+  });
+
   it("labels a raw cancelled plan without cancelled task records", () => {
     render(<ResearchMainPlanProgress summary={summarizePlansForScope([
       { id: "raw-cancelled", parentSessionId: "main", status: "cancelled", tasks: [] },
     ])} />);
-    const pill = screen.getByTestId("plan-progress-open-todo");
+    const pill = screen.getByTestId("research-main-plan-progress");
     expect(pill.textContent).toContain("已取消");
     expect(pill.textContent).not.toContain("已取消 0");
-    expect(pill.querySelector("svg")?.getAttribute("class")).toContain("text-[var(--text-tertiary)]");
+    expect(within(pill).queryByRole("progressbar")).toBeNull();
   });
-  it("shows cancelled branches neutrally in progress, todo and the dispatch queue", async () => {
+  it("shows cancelled branches neutrally in the Plan selector, todo and dispatch queue", async () => {
     const state = emptyCollaboration();
     state.currentTenureId = "current";
     state.currentMainSessionId = "main";
@@ -54,13 +166,12 @@ describe("research workspace surfaces", () => {
     ] }];
     vi.stubGlobal("fetch", vi.fn(async url => response(String(url).includes("/collaboration") ? state : { data: [] })));
     render(<ResearchPipelinePage cwd="/test/project" surface="agents" />);
-    const progress = await screen.findByTestId("research-main-plan-progress");
-    expect(within(progress).getByRole("progressbar").getAttribute("aria-valuenow")).toBe("100");
-    expect(progress.textContent).toContain("完成 1/1 (100%)");
-    expect(progress.textContent).toContain("已取消 1");
-    expect(progress.textContent).not.toMatch(/受阻|未完成/);
-    expect(within(progress).getByTestId("plan-progress-open-todo").querySelector("svg")?.getAttribute("class")).toContain("text-[var(--text-tertiary)]");
-    fireEvent.click(within(progress).getByTestId("plan-progress-open-todo"));
+    const board = within(await screen.findByTestId("research-flow-board"));
+    expect(screen.queryByTestId("research-main-plan-progress")).toBeNull();
+    expect(board.getByTestId("research-flow-plan-trigger").textContent).toContain("1/1");
+    const plans = openPlanMenu(board);
+    expect(plans.getByRole("button", { name: /取消的证据分支/ }).dataset.status).toBe("cancelled");
+    fireEvent.click(plans.getByRole("button", { name: "完整待办" }));
     const panel = screen.getByTestId("research-plan-todo-panel");
     const cancelledItem = within(panel).getAllByTestId("research-plan-todo-item").find(item => item.textContent?.includes("取消的证据分支"))!;
     expect(cancelledItem.textContent).toContain("已取消");
@@ -102,11 +213,11 @@ describe("research workspace surfaces", () => {
     vi.stubGlobal('fetch', vi.fn(async url => response(String(url).includes('/collaboration') ? state : { data: [] })));
     const view = render(<ResearchPipelinePage cwd="/test/project" surface="agents" />);
 
-    await screen.findByRole('button', { name: '展开 Ba 分支 NEB 端点验证 下属节点' });
-    expect(screen.getByRole('button', { name: '展开 Ba 静态输入检查 下属节点' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: '展开 worker-1 下属节点' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: '展开 早期核验会话 下属节点' })).toBeTruthy();
-    expect(view.container.textContent).toContain('批次 #2 · 主 Agent');
+    const board = within(await screen.findByTestId('research-flow-board'));
+    expect(board.getByRole('button', { name: /Ba 分支 NEB 端点验证$/ })).toBeTruthy();
+    expect(board.getByRole('button', { name: /Ba 静态输入检查$/ })).toBeTruthy();
+    expect(board.getByRole('button', { name: /worker-1$/ })).toBeTruthy();
+    expect(board.getByRole('button', { name: /早期核验会话$/ })).toBeTruthy();
     expect(view.container.textContent).not.toContain('01a226');
     fireEvent.click(screen.getByTestId('research-open-queue-modal'));
     const modal = screen.getByTestId('research-dispatch-queue-modal');
@@ -115,7 +226,7 @@ describe("research workspace surfaces", () => {
     expect(modal.textContent).toContain('父会话：worker-1');
     expect(modal.textContent).not.toContain('01a226');
     fireEvent.click(within(modal).getByRole('button', { name: '关闭调度队列弹窗' }));
-    fireEvent.click(within(screen.getByTestId('research-main-plan-progress')).getByTestId('plan-progress-open-todo'));
+    fireEvent.click(openPlanMenu(board).getByRole("button", { name: "完整待办" }));
     const todo = screen.getByTestId('research-plan-todo-panel');
     expect(todo.textContent).toContain('Ba 分支 NEB 端点验证');
     expect(todo.textContent).not.toContain('01a226');
@@ -203,14 +314,13 @@ describe("research workspace surfaces", () => {
     vi.stubGlobal("fetch", vi.fn(async url => response(String(url).includes("/collaboration") ? collaboration
       : { data: [{ id: "collab", cwd: "/test/project", name: "实验协作者", nameSource: "manual", researchSession: provenance }] })));
     render(<ResearchPipelinePage cwd="/test/project" surface="agents" />);
-    await waitFor(() => expect(screen.getByRole("button", { name: /^展开 实验协作者/ })).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: /^展开 实验协作者/ }));
-    fireEvent.click(screen.getByRole("button", { name: "查看 实验协作者 会话详情" }));
+    const board = within(await screen.findByTestId("research-flow-board"));
+    fireEvent.click(within(board.getByRole("button", { name: "实验协作者" }).closest("article")!).getByRole("button", { name: "进入会话 ↗" }));
     expect(screen.getByTestId("research-correction-target").textContent).toContain("发送到会话 collab");
     expect(screen.queryByText("暂无可验证运行记录")).toBeNull();
   });
 
-  it("keeps each main-agent tenure in its own tree and saves scoped limits and removals", async () => {
+  it("keeps history separate from the current wave and saves scoped limits and removals", async () => {
     const state = emptyCollaboration();
     state.currentTenureId = "tenure-two"; state.currentMainSessionId = "new-main";
     state.tenures = [
@@ -243,37 +353,26 @@ describe("research workspace surfaces", () => {
     });
     vi.stubGlobal("fetch", fetcher);
     render(<ResearchPipelinePage cwd="/test/project" surface="agents" />);
-    await waitFor(() => expect(screen.getAllByTestId("research-collaboration-tenure")).toHaveLength(2));
-    const oldTree = screen.getByRole("region", { name: "批次 #1" });
-    const newTree = screen.getByRole("region", { name: "批次 #2" });
-    // Historical tenure is collapsed by default; current tenure is expanded.
-    expect(within(oldTree).getByTestId("historical-tenure-collapsed")).toBeTruthy();
-    expect(within(oldTree).queryByTestId("research-canvas-viewport")).toBeNull();
-    expect(within(newTree).getByText("调度拓扑")).toBeTruthy();
-    expect(within(newTree).getAllByTestId("canvas-parent-edge")).toHaveLength(4);
-    expect(within(newTree).getByTestId("canvas-plan-node").textContent).toContain("排队中的真实计划任务");
-    expect(within(newTree).getByTestId("canvas-captain-plan-progress").textContent).toContain("Plan 进度 0/1");
-    const mainProgress = screen.getByTestId("research-main-plan-progress");
-    expect(mainProgress.textContent).toContain("主 Agent Plan 进度：0/1 个 Plan 已结束");
-    expect(mainProgress.textContent).toContain("排队中 1");
-    expect(mainProgress.textContent).toContain("已结束 1");
-    fireEvent.click(within(mainProgress).getByRole("button", { name: /排队中的真实计划任务/ }));
-    expect(within(newTree).getByTestId("canvas-plan-node").closest(".research-fleet-card")?.className).toContain("ring-2");
+    const board = within(await screen.findByTestId("research-flow-board"));
+    expect(board.getByRole("button", { name: "Plan1.1 · 排队中的真实计划任务" })).toBeTruthy();
+    expect(board.getByRole("button", { name: /当前协作者$/ })).toBeTruthy();
+    expect(board.queryByRole("button", { name: "上一轮协作者" })).toBeNull();
+    expect(screen.queryByTestId("research-main-plan-progress")).toBeNull();
+    const plans = openPlanMenu(board);
+    expect(within(plans.getByRole("list", { name: "任务清单" })).getAllByRole("button").map(item => item.dataset.status)).toEqual(["pending", "done"]);
+    fireEvent.click(plans.getByRole("button", { name: "完整待办" }));
     expect(screen.getByTestId("research-plan-todo-panel")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "关闭 Plan Todolist" }));
     expect(screen.queryByTestId("research-plan-todo-panel")).toBeNull();
 
-    // Expand historical tenure on demand and verify its isolated tree.
-    fireEvent.click(within(oldTree).getByRole("button", { name: "展开历史批次 #1 拓扑图" }));
-    expect(within(oldTree).getByText("调度拓扑")).toBeTruthy();
-    expect(within(oldTree).getAllByTestId("canvas-parent-edge")).toHaveLength(1);
-    expect(within(oldTree).queryByText("当前协作者")).toBeNull();
-    expect(screen.getAllByRole("button", { name: /^从当前批次移除 / })).toHaveLength(4);
+    fireEvent.click(openPlanMenu(board).getByRole("button", { name: /历史批次 1 · 上一轮主会话/ }));
+    expect(board.getByRole("button", { name: "上一轮协作者" })).toBeTruthy();
+    expect(board.queryByRole("button", { name: /当前协作者$/ })).toBeNull();
 
     // Queue modal opens on demand from the toolbar button and hides completed tasks.
     expect(screen.getByText("Multi-Agent 1")).toBeTruthy();
     expect(screen.queryByTestId("research-dispatch-queue-modal")).toBeNull();
-    fireEvent.click(screen.getByTestId("research-open-queue-modal"));
+    fireEvent.click(board.getByRole("button", { name: "队列管理" }));
     const modal = screen.getByTestId("research-dispatch-queue-modal");
     expect(within(modal).getByText("排队中的真实计划任务")).toBeTruthy();
     expect(within(modal).getByText("等待并发槽位")).toBeTruthy();
@@ -289,18 +388,22 @@ describe("research workspace surfaces", () => {
     fireEvent.blur(subInput);
     await waitFor(() => expect(state.limits).toEqual({ maxMultiAgents: 2, maxSubagents: 1 }));
     await waitFor(() => expect(multiInput.disabled).toBe(false));
-    fireEvent.click(within(oldTree).getByRole("button", { name: "从当前批次移除 上一轮协作者" }));
+    fireEvent.click(board.getByRole("button", { name: "上一轮协作者" }));
+    fireEvent.click(board.getByRole("button", { name: "解除协作关联" }));
+    expect(screen.getByRole("group", { name: "确认移除节点" }).textContent).toContain("上一轮协作者");
     fireEvent.click(screen.getByRole("button", { name: "确认移除" }));
-    await waitFor(() => expect(within(oldTree).queryByRole("button", { name: /^展开 上一轮协作者/ })).toBeNull());
-    expect(within(newTree).getByRole("button", { name: /^展开 当前协作者/ })).toBeTruthy();
+    await waitFor(() => expect(board.queryByRole("button", { name: "上一轮协作者" })).toBeNull());
+    fireEvent.click(openPlanMenu(board).getByRole("button", { name: /^Plan1 ·/ }));
+    expect(board.getByRole("button", { name: /当前协作者$/ })).toBeTruthy();
     const posts = fetcher.mock.calls.filter(([, init]) => init?.method === "POST").map(([, init]) => JSON.parse(String(init?.body)));
     expect(posts).toEqual([
       { cwd: "/test/project", expectedRevision: 8, action: "limits", maxMultiAgents: 2, maxSubagents: 1 },
       { cwd: "/test/project", expectedRevision: 9, action: "detach", tenureId: "tenure-one", sessionId: "old-worker" },
     ]);
-    fireEvent.click(within(newTree).getByRole("button", { name: "从当前批次移除 当前主会话" }));
+    fireEvent.click(board.getByRole("button", { name: "Plan1 · 主控 · 当前主会话" }));
+    fireEvent.click(board.getByRole("button", { name: "解除协作关联" }));
     fireEvent.click(screen.getByRole("button", { name: "确认移除" }));
-    await waitFor(() => expect(screen.getAllByTestId("research-collaboration-tenure")).toHaveLength(1));
+    await waitFor(() => expect(board.getByRole("button", { name: "主控 · 等待绑定主会话" })).toBeTruthy());
   });
 
   it("opens the selected historical session when a newer session has the same role", async () => {
@@ -316,8 +419,9 @@ describe("research workspace surfaces", () => {
     };
     vi.stubGlobal("fetch", vi.fn(async url => response(String(url).includes("/collaboration") ? state : { data: [] })));
     render(<ResearchPipelinePage cwd={state.cwd} surface="agents" />);
-    fireEvent.click(await screen.findByRole("button", { name: "展开历史批次 #1 拓扑图" }));
-    fireEvent.click(await screen.findByRole("button", { name: "查看 原实验会话 会话详情" }));
+    const board = within(await screen.findByTestId("research-flow-board"));
+    fireEvent.click(openPlanMenu(board).getByRole("button", { name: /历史批次 1 · 原主任期/ }));
+    fireEvent.click(within(board.getByRole("button", { name: "原实验会话" }).closest("article")!).getByRole("button", { name: "进入会话 ↗" }));
     expect(screen.getByTestId("research-correction-target").textContent).toContain("发送到会话 old-worker");
   });
 
@@ -329,16 +433,16 @@ describe("research workspace surfaces", () => {
       sessionIds: ["main"], snapshots: { main: { title: "研究主会话" } } }];
     vi.stubGlobal("fetch", vi.fn(async url => response(String(url).includes("/collaboration") ? state : { data: [] })));
     render(<ResearchPipelinePage cwd="/test/project" surface="agents" />);
-    await waitFor(() => expect(screen.getByRole("button", { name: /^展开 研究主会话/ })).toBeTruthy());
-    expect(screen.getByTestId("canvas-plan-awaiting-node")).toBeTruthy();
+    const board = within(await screen.findByTestId("research-flow-board"));
+    expect(board.getByRole("button", { name: "主控 · 研究主会话" })).toBeTruthy();
+    expect(board.getByText("待派发首轮研究计划")).toBeTruthy();
     state.tenures[0]!.sessionIds.push("registered-worker");
     state.tenures[0]!.snapshots["registered-worker"] = { title: "刚注册的协作者", parentSessionId: "main" };
     state.revision++;
     act(() => liveState.socket!.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({
       type: "session_added", session: { id: "registered-worker", cwd: "/test/project" },
     }) })));
-    await waitFor(() => expect(screen.getByRole("button", { name: /^展开 刚注册的协作者/ })).toBeTruthy(), { timeout: 1500 });
-    expect(screen.getAllByTestId("canvas-parent-edge")).toHaveLength(1);
+    await waitFor(() => expect(board.getByRole("button", { name: "刚注册的协作者" })).toBeTruthy(), { timeout: 1500 });
   });
 
   it("lets operators start, reorder Multi-Agent queue tasks and reorder Subagent queues", async () => {
@@ -427,7 +531,7 @@ describe("research workspace surfaces", () => {
     });
   });
 
-  it("opens the floating Plan Todolist popup from the top Plan progress bar, filters tasks, maximizes, and jumps to session detail", async () => {
+  it("opens the full Plan Todolist from the topology selector, filters tasks, maximizes, and jumps to session detail", async () => {
     const state = emptyCollaboration();
     state.currentTenureId = "tenure-2";
     state.currentMainSessionId = "main-2";
@@ -459,9 +563,10 @@ describe("research workspace surfaces", () => {
     }];
     vi.stubGlobal("fetch", vi.fn(async url => response(String(url).includes("/collaboration") ? state : { data: [] })));
     render(<ResearchPipelinePage cwd="/test/project" surface="agents" />);
-    await waitFor(() => expect(screen.getByTestId("research-main-plan-progress")).toBeTruthy());
+    const board = within(await screen.findByTestId("research-flow-board"));
+    expect(screen.queryByTestId("research-main-plan-progress")).toBeNull();
     expect(screen.queryByTestId("canvas-plan-open-todo")).toBeNull();
-    fireEvent.click(within(screen.getByTestId("research-main-plan-progress")).getByTestId("plan-progress-open-todo"));
+    fireEvent.click(openPlanMenu(board).getByRole("button", { name: "完整待办" }));
 
     const panel = screen.getByTestId("research-plan-todo-panel");
     expect(within(panel).getAllByTestId("research-plan-todo-item")).toHaveLength(3);

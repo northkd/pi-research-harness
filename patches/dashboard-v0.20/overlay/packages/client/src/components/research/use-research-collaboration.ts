@@ -1,10 +1,23 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePluginSocket, useShellConnectionStatus } from "@blackbelt-technology/dashboard-plugin-runtime";
 import type { ServerToBrowserMessage } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
+import type {
+  ResearchBlackboardSnapshot,
+  ResearchCommunicationMetadata,
+  ResearchRouterDecisionLink,
+  ResearchRouterState,
+  RouterDecisionRecord,
+} from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
+import type { ResearchModelTier } from "@blackbelt-technology/pi-dashboard-shared/research-session.js";
 import { useApiBase } from "../../lib/api/api-context.js";
 
 export interface CollaborationLimits { maxMultiAgents: number; maxSubagents: number }
-export interface CollaborationMember { title?: string | null; role?: string; task?: string; taskId?: string; model?: string; status?: string; parentSessionId?: string }
+export interface CollaborationMember {
+  title?: string | null; role?: string; task?: string; taskId?: string; model?: string; status?: string; parentSessionId?: string;
+  requestedModel?: string; modelTier?: ResearchModelTier;
+}
+export type CollaborationRouterDecision = ResearchRouterDecisionLink
+  & Partial<Pick<RouterDecisionRecord, "suggestedUnits" | "attempts" | "routerModelRequested" | "sessionId">>;
 export interface CollaborationTenure {
   id: string; ordinal: number; mainSessionId: string; status: "current" | "historical" | "removed";
   startedAt: string; endedAt?: string;
@@ -16,6 +29,8 @@ export interface CollaborationPlanTask {
   task: string;
   status: string;
   stage?: string;
+  requestedModel?: string;
+  modelTier?: ResearchModelTier;
   sessionId?: string;
   requestId?: string;
   waitingReason?: string;
@@ -25,6 +40,13 @@ export interface CollaborationPlanTask {
   dependsOn?: string[];
   error?: string;
   summary?: string;
+  resultSummary?: string;
+  evidence?: string[];
+  taskTruncated?: boolean;
+  createdAt?: string;
+  startedAt?: string;
+  launchedAt?: string;
+  finishedAt?: string;
 }
 export interface CollaborationPlan {
   id: string;
@@ -43,11 +65,13 @@ export interface CollaborationPlan {
   readOnly?: boolean;
   createdAt?: string;
   updatedAt?: string;
+  routerDecision?: ResearchRouterDecisionLink;
   tasks: CollaborationPlanTask[];
 }
 export interface CollaborationNativeQueueItem {
   id?: string;
   requestId?: string;
+  nativeRunId?: string;
   parentSessionId?: string;
   tenureId?: string;
   role?: string;
@@ -57,20 +81,18 @@ export interface CollaborationNativeQueueItem {
   rank?: number;
   queueReason?: string;
   createdAt?: string;
+  startedAt?: string;
+  updatedAt?: string;
+  releasedAt?: string;
 }
-export interface CollaborationCommunicationItem {
+export interface CollaborationCommunicationItem extends Partial<Omit<ResearchCommunicationMetadata, "edgeKind">> {
   id: string;
   from: string;
   to: string;
   kind: "request" | "reply" | "decision" | "progress" | "result" | string;
   status?: "completed" | "partial" | "blocked" | "failed" | string | null;
-  edgeKind?: "peer" | "parent-child" | string;
+  edgeKind?: ResearchCommunicationMetadata["edgeKind"] | string;
   broadcast?: boolean;
-  sourceTaskId?: string | null;
-  targetTaskId?: string | null;
-  sourceRole?: string | null;
-  targetRole?: string | null;
-  targetPlanId?: string | null;
   summary: string;
   evidence?: string[];
   resolved?: boolean;
@@ -85,6 +107,8 @@ export interface CollaborationSnapshot {
   tenures: CollaborationTenure[]; plans: CollaborationPlan[];
   nativeQueue: CollaborationNativeQueueItem[];
   communications?: CollaborationCommunicationItem[];
+  routerState?: ResearchRouterState | null;
+  blackboard?: ResearchBlackboardSnapshot | null;
 }
 type Change = { action: "select-main"; sessionId: string }
   | { action: "detach"; sessionId: string; tenureId: string }
@@ -118,7 +142,12 @@ function snapshotOf(value: unknown): CollaborationSnapshot {
       || !row.limits || !row.limitMaximums || !Array.isArray(row.tenures) || !Array.isArray(row.plans) || !Array.isArray(row.nativeQueue)) {
     throw new Error("协作响应无效");
   }
-  return row;
+  return {
+    ...row,
+    communications: row.communications ?? [],
+    routerState: row.routerState ?? null,
+    blackboard: row.blackboard ?? null,
+  };
 }
 
 class CollaborationRequestError extends Error {
@@ -140,7 +169,7 @@ async function request(url: string, options: RequestInit) {
   return snapshotOf(body);
 }
 
-export function useResearchCollaboration(cwd: string, visible: boolean, connectionGeneration?: number) {
+export function useResearchCollaboration(cwd: string, visible: boolean, connectionGeneration?: number, { poll = true } = {}) {
   const apiBase = useApiBase();
   const socket = usePluginSocket();
   const authorized = useShellConnectionStatus() !== "auth_required";
@@ -153,9 +182,20 @@ export function useResearchCollaboration(cwd: string, visible: boolean, connecti
   const [queueFeedback, setQueueFeedback] = useState<string | null>(null);
   const mutation = useRef<symbol | null>(null);
   const reading = useRef<AbortController | null>(null);
+  const refreshQueued = useRef(false);
   const visibleRecord = record?.scope === scope ? record : undefined;
   const snapshot = visibleRecord?.snapshot ?? null;
-  const canonicalCwd = snapshot?.cwd ?? cwd;
+  const watchScope = useMemo(() => {
+    const ids = new Set(snapshot?.tenures.flatMap(tenure => tenure.sessionIds));
+    if (snapshot?.currentMainSessionId) ids.add(snapshot.currentMainSessionId);
+    for (const plan of snapshot?.plans ?? []) {
+      ids.add(plan.parentSessionId);
+      for (const task of plan.tasks ?? []) if (task.sessionId) ids.add(task.sessionId);
+    }
+    return { cwd: snapshot?.cwd ?? cwd, adopted: snapshot?.adopted, ids };
+  }, [snapshot, cwd]);
+  const watch = useRef(watchScope);
+  watch.current = watchScope;
 
   useEffect(() => {
     setQueueFeedback(null);
@@ -163,8 +203,13 @@ export function useResearchCollaboration(cwd: string, visible: boolean, connecti
 
   const clearQueueFeedback = useCallback(() => setQueueFeedback(null), []);
 
-  const refresh = useCallback(async () => {
-    if (!visible || !authorized || document.hidden || mutation.current || reading.current || currentScope.current !== scope) return;
+  const refresh = useCallback(async function refresh() {
+    if (!visible || !authorized || document.hidden || mutation.current || currentScope.current !== scope) return;
+    if (reading.current) {
+      refreshQueued.current = true;
+      return;
+    }
+    refreshQueued.current = false;
     const controller = new AbortController();
     reading.current = controller;
     try {
@@ -179,28 +224,48 @@ export function useResearchCollaboration(cwd: string, visible: boolean, connecti
           error: error instanceof Error ? error.message : "读取协作状态失败" }));
       }
     } finally {
-      if (reading.current === controller) reading.current = null;
+      if (reading.current === controller) {
+        reading.current = null;
+        if (refreshQueued.current) void refresh();
+      }
     }
   }, [authorized, cwd, endpoint, scope, visible]);
 
   useEffect(() => {
     if (!visible || !authorized) return;
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 3000);
+    const timer = poll ? window.setInterval(() => void refresh(), 3000) : undefined;
     const onVisible = () => void refresh();
     const onChanged = (event: Event) => {
       const update = (event as CustomEvent<{ cwd: string; endpoint: string }>).detail;
-      if (update?.cwd === canonicalCwd && update.endpoint === endpoint) void refresh();
+      if (update?.cwd === watch.current.cwd && update.endpoint === endpoint) void refresh();
     };
     let registryTimer: number | undefined;
     const onRegistry = (event: MessageEvent) => {
-      if (registryTimer !== undefined || typeof event.data !== "string" || !/"session_(added|updated)"/.test(event.data)) return;
+      if (registryTimer !== undefined || typeof event.data !== "string") return;
+      const type = /^\s*\{\s*"type"\s*:\s*"([^"]+)"/.exec(event.data)?.[1];
+      if (type === "event") {
+        if (!/"eventType"\s*:\s*"(agent_end|tool_execution_end)"/.test(event.data)) return;
+      } else if (type !== "session_added" && type !== "session_updated" && type !== "session_removed" && type !== "session_archived") {
+        return;
+      }
       let message: ServerToBrowserMessage;
       try { message = JSON.parse(event.data); } catch { return; }
-      const relevant = message.type === "session_added"
-        ? message.session.cwd === canonicalCwd || message.session.resWorkflow?.canonicalCwd === canonicalCwd
-        : message.type === "session_updated" && (message.updates.resWorkflow?.canonicalCwd === canonicalCwd
-          || message.updates.researchSession?.workflowCwd === canonicalCwd);
+      const project = watch.current;
+      let relevant = false;
+      if (message.type === "session_added") {
+        relevant = message.session.resWorkflow?.canonicalCwd === project.cwd
+          || message.session.researchSession?.workflowCwd === project.cwd
+          || (project.adopted === true && message.session.cwd === project.cwd);
+      } else if (message.type === "session_updated") {
+        relevant = message.updates.resWorkflow?.canonicalCwd === project.cwd || message.updates.researchSession?.workflowCwd === project.cwd
+          || (project.ids.has(message.sessionId) && (message.updates.status !== undefined || message.updates.name !== undefined));
+      } else if (message.type === "session_removed" || message.type === "session_archived") {
+        relevant = project.ids.has(message.sessionId);
+      } else if (message.type === "event" && project.ids.has(message.sessionId)) {
+        relevant = message.event.eventType === "agent_end"
+          || (message.event.eventType === "tool_execution_end" && message.event.data?.toolName === "research_dispatch");
+      }
       if (relevant) registryTimer = window.setTimeout(() => { registryTimer = undefined; void refresh(); }, 150);
     };
     document.addEventListener("visibilitychange", onVisible);
@@ -209,13 +274,14 @@ export function useResearchCollaboration(cwd: string, visible: boolean, connecti
     return () => {
       reading.current?.abort();
       reading.current = null;
+      refreshQueued.current = false;
       window.clearInterval(timer);
       window.clearTimeout(registryTimer);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener(collaborationChanged, onChanged);
       socket?.removeEventListener("message", onRegistry);
     };
-  }, [authorized, canonicalCwd, endpoint, refresh, socket, visible]);
+  }, [authorized, endpoint, poll, refresh, socket, visible]);
 
   async function change(input: Change) {
     if (!snapshot || !authorized || mutation.current || currentScope.current !== scope) return false;

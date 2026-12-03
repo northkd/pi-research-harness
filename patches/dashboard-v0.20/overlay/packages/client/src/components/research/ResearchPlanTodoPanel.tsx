@@ -163,6 +163,7 @@ function toneVisual(tone: PlanTaskStatusTone): { icon: string; iconClass: string
  */
 export function ResearchPlanTodoPanel({
   planId,
+  initialTaskId,
   snapshot,
   controller,
   onSelectPlan,
@@ -170,6 +171,7 @@ export function ResearchPlanTodoPanel({
   onInspectSession,
 }: {
   planId: string | null;
+  initialTaskId?: string;
   snapshot: CollaborationSnapshot | null;
   controller: Controller;
   onSelectPlan?: (planId: string) => void;
@@ -207,8 +209,8 @@ export function ResearchPlanTodoPanel({
 
   useEffect(() => {
     setActiveTab("all");
-    setExpandedTaskIds(new Set());
-  }, [planId]);
+    setExpandedTaskIds(new Set(initialTaskId ? [initialTaskId] : []));
+  }, [planId, initialTaskId]);
 
   useEffect(() => () => resizeCleanupRef.current?.(), []);
 

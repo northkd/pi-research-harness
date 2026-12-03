@@ -74,49 +74,42 @@ export function useSessionActions(deps: SessionActionDeps) {
   // UUIDv4 even in a non-secure context (plain-http LAN origin) — see randomUuid().
   const mintRequestId = randomUuid;
 
-  const handleAbort = useCallback(() => {
-    if (!selectedId) return;
-    // Drop any optimistic `pendingPrompt` for this session. Abort tells
-    // the bridge to drop its queue (`clearQueueOnAbort`), so any text
-    // that was being represented as a queue chip will no longer appear
-    // in the next `queue_state` snapshot. Without this client-side
-    // clear, the chip-vs-card swap rule un-fires and the optimistic
-    // card pops back into view until pi finally emits `agent_end`.
-    // See change: surface-mid-turn-prompt-queue.
+  // Either stop clears the bridge queue, so the optimistic prompt must go too.
+  const clearPendingPrompt = useCallback((sessionId: string) => {
     setSessionStates((prev) => {
+      const current = prev.get(sessionId);
+      if (!current?.pendingPrompt) return prev;
       const next = new Map(prev);
-      const current = next.get(selectedId);
-      if (current?.pendingPrompt) {
-        next.set(selectedId, { ...current, pendingPrompt: undefined });
-      }
+      next.set(sessionId, { ...current, pendingPrompt: undefined });
       return next;
     });
-    send({ type: "abort", sessionId: selectedId });
-  }, [selectedId, send, setSessionStates]);
+  }, [setSessionStates]);
 
+  const handleAbortSession = useCallback((sessionId: string) => {
+    clearPendingPrompt(sessionId);
+    send({ type: "abort", sessionId });
+  }, [clearPendingPrompt, send]);
+  const handleAbort = useCallback(() => {
+    if (selectedId) handleAbortSession(selectedId);
+  }, [selectedId, handleAbortSession]);
+
+  const handleForceKillSession = useCallback((sessionId: string) => {
+    clearPendingPrompt(sessionId);
+    send({ type: "force_kill", sessionId });
+  }, [clearPendingPrompt, send]);
   const handleForceKill = useCallback(() => {
-    if (!selectedId) return;
-    // Same rationale as handleAbort: force_kill nukes the pi process, so
-    // any optimistic pendingPrompt is doubly defunct. Clear it client-
-    // side so the optimistic card doesn't linger past the kill.
-    setSessionStates((prev) => {
-      const next = new Map(prev);
-      const current = next.get(selectedId);
-      if (current?.pendingPrompt) {
-        next.set(selectedId, { ...current, pendingPrompt: undefined });
-      }
-      return next;
-    });
-    send({ type: "force_kill", sessionId: selectedId });
-  }, [selectedId, send, setSessionStates]);
+    if (selectedId) handleForceKillSession(selectedId);
+  }, [selectedId, handleForceKillSession]);
 
   // Graceful stop-after-turn: let the agent finish the current turn, then
   // shut the session down cleanly. Distinct from abort (mid-stream) and
   // force_kill (SIGKILL). See change: adopt-pi-071-072-073-features.
+  const handleStopSessionAfterTurn = useCallback((sessionId: string) => {
+    send({ type: "stop_after_turn", sessionId });
+  }, [send]);
   const handleStopAfterTurn = useCallback(() => {
-    if (!selectedId) return;
-    send({ type: "stop_after_turn", sessionId: selectedId });
-  }, [selectedId, send]);
+    if (selectedId) handleStopSessionAfterTurn(selectedId);
+  }, [selectedId, handleStopSessionAfterTurn]);
 
   // ── Follow-up queue mutation (bridge-owned buffer) ──────────────────
   //
@@ -590,7 +583,8 @@ export function useSessionActions(deps: SessionActionDeps) {
   }, [selectedId, send]);
 
   return {
-    handleAbort, handleForceKill, handleStopAfterTurn, handleCancelPending, handleRespondToUi, handleFlowAction, handleSend,
+    handleAbort, handleForceKill, handleStopAfterTurn, handleAbortSession, handleForceKillSession, handleStopSessionAfterTurn,
+    handleCancelPending, handleRespondToUi, handleFlowAction, handleSend,
     handleSelect, handleRenameSession, handleShutdownSession, handleKillProcess,
     handleSendPromptToSession, handleRetrySession, handleResumeSession, handleResumeSessionKeepPosition, handleSpawnSession,
     markPromptUndelivered,

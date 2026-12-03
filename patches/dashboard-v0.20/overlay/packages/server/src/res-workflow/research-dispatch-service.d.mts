@@ -1,5 +1,6 @@
-import type { createResearchSessionService, UnregisteredResearchSession } from './research-session-service.mjs';
-import type { ResearchDispatchTask, ResearchSessionStage } from '@blackbelt-technology/pi-dashboard-shared/research-session.js';
+import type { createResearchSessionService, ResearchSessionTaskContext, UnregisteredResearchSession, VerifiedResearchScope } from './research-session-service.mjs';
+import type { ResearchDispatchTask, ResearchModelTier, ResearchSessionStage } from '@blackbelt-technology/pi-dashboard-shared/research-session.js';
+import type { ResearchBlackboardEntry, ResearchRouterDecisionLink } from '@blackbelt-technology/pi-dashboard-shared/res-workflow.js';
 type Sessions = ReturnType<typeof createResearchSessionService>;
 export type ResearchDispatchPlanMode = 'tasks' | 'delegate';
 export type ResearchDispatchTerminalStatus = 'completed' | 'failed' | 'blocked';
@@ -32,10 +33,14 @@ export interface ResearchDispatchTaskState extends ResearchDispatchTask {
   waitingReason?: string;
   rank?: number;
   queueRank?: number;
+  requestedModel?: string;
+  modelTier?: ResearchModelTier;
 }
 export type ResearchDispatchPeerState = 'in_progress' | 'queued' | 'ended';
 export interface ResearchDispatchPeer {
-  taskId: string;
+  planId: string | null;
+  parentSessionId: string;
+  taskId: string | null;
   role: string;
   stage: ResearchSessionStage;
   state: ResearchDispatchPeerState;
@@ -46,11 +51,16 @@ export interface ResearchDispatchPeer {
   communicatable: { message: boolean | 'deferred'; request: boolean };
 }
 export interface ResearchDispatchPeerContext {
-  plan: { id: string; parentSessionId: string; rootSessionId: string; tenureId: string | null;
-    cwd: string; ownerKey: string; charterHash: string; adoptionId: string };
+  plan: VerifiedResearchScope & { id: string | null; parentSessionId: string; rootSessionId: string; tenureId: string | null };
   task: ResearchDispatchPeer;
   state: ResearchDispatchPeerState;
   peers: ResearchDispatchPeer[];
+  crossPlanPeers: ResearchDispatchPeer[];
+}
+export interface ResearchMainPeerContext extends Omit<ResearchDispatchPeerContext, 'plan' | 'task'> {
+  main: true;
+  plan: VerifiedResearchScope & { id: null; parentSessionId: null; rootSessionId: string; tenureId: string };
+  task: { taskId: null; role: 'main' };
 }
 export interface ResearchDispatchPlan {
   id: string;
@@ -63,6 +73,7 @@ export interface ResearchDispatchPlan {
   concurrency: number;
   schedulingPaused?: boolean;
   readOnly?: true;
+  routerDecision?: ResearchRouterDecisionLink;
   error?: string;
   tasks: ResearchDispatchTaskState[];
   createdAt: string;
@@ -75,6 +86,8 @@ export interface ResearchDispatchSnapshot {
   plans: ResearchDispatchPlan[];
   peers: ResearchDispatchPeer[];
   omittedPeers: number;
+  crossPlanPeers: ResearchDispatchPeer[];
+  omittedCrossPlanPeers: number;
   atomicReason: string | null;
   collaborator: boolean;
   brief: ResearchDispatchBrief | null;
@@ -100,13 +113,20 @@ export function createResearchDispatchService(deps: {
   now?(): Date;
   registrationGraceMs?: number;
   maxRootTasks?: number;
+  recentRouterDecision?(scope: VerifiedResearchScope, sessionId: string, createdAt: string): ResearchRouterDecisionLink | null;
+  harvestFinding?(scope: VerifiedResearchScope, entry: ResearchBlackboardEntry | null): void;
+  isSessionCompleted?(spawnToken: string): boolean;
   bindDeferredPeerMessages?(input: { planId: string; taskId: string; sessionId: string }): unknown;
   expireDeferredPeerMessages?(input: { planId: string; taskId: string }): unknown;
 }): {
   handle(input: { body: unknown; principal?: { iss: string; sub: string } | null; expiresAt?: number | null }): Promise<ResearchDispatchSnapshot>;
   tick(): Promise<void>;
-  getPeerContext(sessionId: string): ResearchDispatchPeerContext | null;
+  getPeerContext(sessionId: string, scope?: VerifiedResearchScope): ResearchDispatchPeerContext | null;
+  getMainPeerContext(scope: VerifiedResearchScope & { parent: any }, policy?: { mainSessionId?: string; tenureId?: string } | null): ResearchMainPeerContext | null;
+  correlateRouterDecision(scope: VerifiedResearchScope, sessionId: string, decidedAt: string): Promise<void>;
   getPeerTask(input: { planId: string; taskId: string }): ResearchDispatchPeer | null;
+  startupPeers(scope: VerifiedResearchScope, assignment?: ResearchSessionTaskContext): ResearchDispatchPeer[];
+  listFindings(scope: VerifiedResearchScope): ResearchBlackboardEntry[];
   acknowledgeReceipt(sessionId: string, promptId: string): Promise<void>;
   isCompleted(spawnToken: string): boolean;
   isWaitingCoordinator(sessionId: string): boolean;

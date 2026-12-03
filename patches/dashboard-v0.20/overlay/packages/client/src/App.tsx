@@ -11,6 +11,7 @@ import { YoloComposerStrip } from "./components/access-grant/YoloIndicators.js";
 import { CanvasDriver } from "./components/canvas/CanvasDriver.js";
 import { ChatView, type ChatViewHandle } from "./components/chat/ChatView.js";
 import { CommandInput } from "./components/chat/CommandInput.js";
+import { SessionPlanStrip } from "./components/chat/SessionPlanStrip.js";
 import { ConnectionStatusBanner } from "./components/connectivity/ConnectionStatusBanner.js";
 import { ServerSelector } from "./components/connectivity/ServerSelector.js";
 import type { DirectorySettingsPage } from "./components/DirectorySettings/DirectorySettings.js";
@@ -82,7 +83,7 @@ import { type SendVerdict, useWebSocket } from "./hooks/useWebSocket.js";
 import { fetchArchivedSessionById } from "./lib/api/archived-sessions-api.js";
 import { getInitialWsUrl, LAST_SERVER_KEY, performServerSwitch } from "./lib/api/server-switch.js";
 import { openStagingSocket } from "./lib/api/staging-socket.js";
-import { EMPTY_CANVAS_STATE } from "./lib/canvas/canvas-gate.js";
+import { canvasViewportTier, EMPTY_CANVAS_STATE } from "./lib/canvas/canvas-gate.js";
 import { composerLiveness, isComposerWorking } from "./lib/chat/composer-liveness.js";
 // SubagentPopoutPage no longer imported by the shell — it's registered via
 // the subagents-plugin's `shell-overlay-route` claim and mounted through
@@ -218,7 +219,8 @@ import { type PendingSpawnEntry, useSessionActions } from "./hooks/useSessionAct
 import { useResWorkflowSpawnChoice } from "./hooks/useResWorkflowSpawnChoice.js";
 import { useViewDispatcher } from "./hooks/useViewDispatcher.js";
 import { ApiContext, deriveApiBase, setGlobalApiBase, VITE_API_URL } from "./lib/api/api-context.js";
-import { buildContextUsageMap } from "./lib/context-usage.js";
+import { buildContextUsageMap, reconcileContextUsage } from "./lib/context-usage.js";
+import { loadSplitState, saveSplitState } from "./lib/layout/split-state.js";
 import { t as i18nT, registerPluginCatalog, useI18n } from "./lib/i18n/i18n.js";
 import { loginRedirectFor } from "./lib/identity/login-session.js";
 import { LiveSessionCwdsProvider, liveCwdKey } from "./lib/preview/use-mermaid-source.js";
@@ -797,6 +799,13 @@ export default function App() {
   const launchSource = useLaunchSource();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [sessions, setSessions] = useState<Map<string, DashboardSession>>(new Map());
+  const sessionCosts = useMemo<Readonly<Record<string, number>>>(() => {
+    const costs: Record<string, number> = Object.create(null);
+    for (const [id, session] of sessions) {
+      if (typeof session.cost === "number" && Number.isFinite(session.cost)) costs[id] = session.cost;
+    }
+    return costs;
+  }, [sessions]);
   const [sessionStates, setSessionStates] = useState<Map<string, SessionState>>(new Map());
   const sessionStatesRef = useRef(sessionStates);
   sessionStatesRef.current = sessionStates;
@@ -1959,11 +1968,6 @@ export default function App() {
     [sessionStates, sessions],
   );
 
-  // Header context-usage value derived the same way the session card does:
-  // shared two-tier map (live event-reducer value, else persisted fallback),
-  // falling back to raw live state only if the map has no entry.
-  // See change: align-content-header-context-usage.
-
   const sessionActions = useSessionActions({
     selectedId, send, navigate, setMobileOpen,
     sessions, setSessions, setSessionStates, sessionStatesRef, setSpawningCwds, setTerminals,
@@ -1975,7 +1979,8 @@ export default function App() {
     // primitives). QueuePanel is display-only; Stop is now the bare abort
     // (no yank-to-draft, which produced ghost duplicates). See change:
     // honest-mid-turn-queue-surface.
-    handleAbort, handleForceKill, handleStopAfterTurn, handleCancelPending, handleRespondToUi, handleSend,
+    handleAbort, handleForceKill, handleStopAfterTurn, handleAbortSession, handleForceKillSession, handleStopSessionAfterTurn,
+    handleCancelPending, handleRespondToUi, handleSend,
     handleSelect, handleRenameSession, handleShutdownSession, handleKillProcess,
     handleSendPromptToSession, handleRetrySession, handleResumeSession, handleResumeSessionKeepPosition, handleSpawnSession,
     handleArchiveSession, handleUnarchiveSession, handleSetSessionTags, removeTagGlobally,
@@ -1986,6 +1991,20 @@ export default function App() {
     removeFollowUpEntry, editFollowUpEntry, promoteFollowUpEntry, clearFollowUpEntries,
     markPromptUndelivered,
   } = sessionActions;
+  const handleSelectResearchSession = useCallback((sessionId: string) => {
+    if (sessionId !== selectedSessionIdRef.current) {
+      const split = loadSplitState(sessionId);
+      const tablet = canvasViewportTier(window.innerWidth, window.innerHeight) === "tablet";
+      if (split.mode === "full" || (split.mode === "split" && tablet)) {
+        saveSplitState(sessionId, { ...split, mode: "closed" });
+      }
+    }
+    if (sessionsRef.current.has(sessionId)) handleSelect(sessionId);
+    else {
+      navigate(`/session/${encodeURIComponent(sessionId)}?archived=1`);
+      setMobileOpen(false);
+    }
+  }, [handleSelect, navigate]);
   const manualSpawn = useResWorkflowSpawnChoice({
     apiBase,
     connectionKey: JSON.stringify([wsUrl, status, connectionGeneration]),
@@ -2319,6 +2338,10 @@ export default function App() {
       onReplaceProposal={handleReplaceProposal}
       onRename={handleRenameSession}
       onShutdown={handleShutdownSession}
+      onStopSession={handleAbortSession}
+      onStopSessionAfterTurn={handleStopSessionAfterTurn}
+      onForceKillSession={handleForceKillSession}
+      onSetSessionTags={handleSetSessionTags}
       onResume={handleResumeSession}
       onResumeKeepPosition={handleResumeSessionKeepPosition}
       onArchiveSession={handleArchiveSession}
@@ -2557,7 +2580,14 @@ export default function App() {
     // An ended session's chips show the user's pending pick, else the last known value.
     const endedView = !readOnly && sessionIdArg === liveSelectedId && endedComposer.isEnded;
     const endedPick = endedView ? endedComposer.pick : undefined;
-    const selectedContextUsage = contextUsageMap.get(selectedId) ?? selectedState.contextUsage;
+    const composerModel = endedPick?.model ?? selectedState.model ?? selectedSession?.model;
+    const composerModels = endedView ? endedComposer.models : modelsMap.get(selectedId);
+    const activeModelInfo = composerModels?.find(model => `${model.provider}/${model.id}` === composerModel);
+    const contextUsage = contextUsageMap.get(selectedId) ?? selectedState.contextUsage;
+    const selectedContextUsage = contextUsage && reconcileContextUsage(contextUsage, selectedSession?.contextWindow, activeModelInfo?.contextWindow);
+    const showContextBar = selectedSession?.displayPrefsOverride?.contextUsageBar ?? displayPrefs?.contextUsageBar ?? true;
+    const showStats = selectedSession?.displayPrefsOverride?.tokenStatsBar ?? displayPrefs?.tokenStatsBar ?? true;
+    const interactive = !frozen && !readOnly && selectedId === liveSelectedId;
     // Reuse the memoised history for the LIVE session; only a frozen underlay
     // pays the extraction, and only for a session it is actually showing.
     const selectedHistory =
@@ -2673,52 +2703,24 @@ export default function App() {
             )}
             <span className="flex-1" />
           </div>
-          {selectedContextUsage && selectedContextUsage.contextWindow > 0 && (
-            <div className="mt-1">
-              <div data-testid="session-context-row" className="flex items-center gap-2 text-[10px]">
-                <span>{selectedContextUsage.tokens != null ? `${Math.round((selectedContextUsage.tokens / 1000))}k` : "—"}</span>
-                <div className="flex-1 h-1.5 bg-[var(--bg-tertiary)] rounded-full overflow-hidden">
-                  {selectedContextUsage.tokens != null && (
-                    <div
-                      className="h-full bg-blue-500 rounded-full"
-                      style={{ width: `${Math.min((selectedContextUsage.tokens / selectedContextUsage.contextWindow) * 100, 100)}%` }}
-                    />
-                  )}
-                </div>
-                <span>{Math.round(selectedContextUsage.contextWindow / 1000)}k</span>
-              </div>
-            </div>
-          )}
         </div>
       )}
-      {!isMobile && (() => {
-        // Effective pref = override ?? global ?? true (default visible while
-        // prefs load). "Token stats bar" gates the butterfly chart + stats;
-        // "Context usage bar" independently gates the progress bar.
-        // See change: configurable-chat-display.
-        const statsOverride = selectedSession?.displayPrefsOverride?.tokenStatsBar;
-        const showStats = statsOverride ?? displayPrefs?.tokenStatsBar ?? true;
-        const ctxOverride = selectedSession?.displayPrefsOverride?.contextUsageBar;
-        const showContextBar = ctxOverride ?? displayPrefs?.contextUsageBar ?? true;
-        if (!showStats && !showContextBar) return null;
-        return (
-          <TokenStatsBar
-            turnStats={selectedState.turnStats}
-            contextUsage={selectedContextUsage}
-            tokensIn={selectedState.tokensIn}
-            tokensOut={selectedState.tokensOut}
-            cacheRead={selectedState.cacheRead}
-            cacheWrite={selectedState.cacheWrite}
-            cost={selectedState.cost}
-            sessionId={selectedId}
-            sessionStatus={selectedState.status}
-            onTurnClick={(turnIndex) => chatViewRef.current?.scrollToTurn(turnIndex)}
-            showStats={showStats}
-            showCost={false}
-            showContextBar={showContextBar}
-          />
-        );
-      })()}
+      {!isMobile && showStats && (
+        <TokenStatsBar
+          turnStats={selectedState.turnStats}
+          tokensIn={selectedState.tokensIn}
+          tokensOut={selectedState.tokensOut}
+          cacheRead={selectedState.cacheRead}
+          cacheWrite={selectedState.cacheWrite}
+          cost={selectedState.cost}
+          sessionId={selectedId}
+          sessionStatus={selectedState.status}
+          onTurnClick={(turnIndex) => chatViewRef.current?.scrollToTurn(turnIndex)}
+          showStats={showStats}
+          showCost={false}
+          showContextBar={false}
+        />
+      )}
           {/* Plugin slot: content-header-sticky — contributions from
               flows-plugin (FlowDashboardClaim) and future plugins. The
               shell renders zero flow-specific content. See change:
@@ -2876,6 +2878,8 @@ export default function App() {
           />
           {/* Active-YOLO strip directly above the composer. See change: fix-yolo-indicator-overflow. */}
           <YoloComposerStrip cwd={selectedSession?.cwd} />
+          {selectedSession && <SessionPlanStrip key={selectedId} session={selectedSession} messages={selectedState.messages}
+            connectionGeneration={connectionGeneration} canLoadResearch={!frozen && status === "connected"} />}
           <CommandInput
             commands={selectedCommands}
             onSend={wrappedHandleSend}
@@ -2908,8 +2912,8 @@ export default function App() {
             sessionMessages={selectedState.messages}
             commandsOrigin={selectedCommandsOrigin}
             unsetLabel={endedView ? t("directoryHome.piDefault", undefined, "pi default") : undefined}
-            model={endedPick?.model ?? selectedState.model ?? selectedSession?.model}
-            models={endedView ? endedComposer.models : modelsMap.get(selectedId)}
+            model={composerModel}
+            models={composerModels}
             favorites={favoriteModels}
             onToggleFavorite={(label, makeFavorite) =>
               send({ type: makeFavorite ? "favorite_model" : "unfavorite_model", label })
@@ -2941,7 +2945,9 @@ export default function App() {
             onRefreshModels={() => selectedId && send({ type: "request_models", sessionId: selectedId })}
             onOpenProviderSettings={openProviderSettings}
             modelRefreshErrors={modelRefreshErrorsMap.get(selectedId)}
-            contextUsage={selectedContextUsage}
+            contextUsage={showContextBar ? selectedContextUsage : undefined}
+            contextCacheRead={selectedState.turnStats.at(-1)?.cacheRead}
+            onCompact={interactive && selectedSession && selectedSession.driver !== "acp" ? () => handleSend("/compact") : undefined}
           />
             </>
           )}
@@ -3322,6 +3328,8 @@ export default function App() {
           <SplitWorkspaceProvider
             sessionId={selectedId ?? ""}
             cwd={selectedSession?.cwd ?? ""}
+            onSelectSession={handleSelectResearchSession}
+            sessionCosts={sessionCosts}
             orientation={isMobile ? "v" : "h"}
             fileResults={fileResults}
             onFilenameSearch={handleListFiles}

@@ -8,14 +8,7 @@ import { createResWorkflowService, ResWorkflowError, type ResWorkflowAccess, typ
 import { registerResWorkflowRoutes } from '../routes/res-workflow-routes.js';
 import { createDefaultResearchSessionVerifier } from '../routes/res-workflow-research-session-routes.js';
 
-function harnessRoot() {
-  let cursor = path.dirname(fileURLToPath(import.meta.url));
-  for (;;) {
-    if (fs.existsSync(path.join(cursor, 'extensions/research-loop/src/charter-binding.mjs'))) return cursor;
-    const parent = path.dirname(cursor); if (parent === cursor) throw new Error('Native binding backend missing'); cursor = parent;
-  }
-}
-const harness = harnessRoot(), researchLoopRoot = path.join(harness, 'extensions/research-loop');
+const harness = fileURLToPath(new URL('../../../../../releases/harness-0.20-ee2e0e0', import.meta.url)), researchLoopRoot = path.join(harness, 'extensions/research-loop');
 const roots: string[] = [], apps: FastifyInstance[] = [], services: ResWorkflowService[] = [];
 afterEach(async () => {
   for (const app of apps.splice(0)) await app.close();

@@ -101,7 +101,7 @@ describe("research scientific panels", () => {
     expect(screen.getByTestId("canvas-session-node").textContent).not.toContain("工作流创建");
     fetchMock.mockImplementation(() => new Promise(() => {}));
     view.rerender(<ResearchExecutionPanels {...props} cwd="/different-project" />);
-    expect(screen.getByTestId("canvas-session-origin").textContent).toContain("来源未记录");
+    expect(screen.queryByTestId("canvas-session-origin")).toBeNull();
     expect(screen.getByTestId("canvas-session-node").textContent).not.toContain("用户建立的研究会话");
   });
 

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import Fastify from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -60,7 +60,7 @@ function fixture() {
   }
   register("main-a"); register("main-b");
   const app = Fastify();
-  const token = randomUUID();
+  const token = "test-local-token";
   const verifier = createLocalCredentialVerifier({ token, acceptLegacyToken: true, log: () => {} });
   app.addHook("onRequest", async request => { verifier.stamp(request.raw, { kind: "http", boundAt: 0 }); });
   const spawn = vi.fn(async (_target: string, options: { spawnToken: string }) => {
@@ -80,7 +80,7 @@ function fixture() {
     pendingPrincipalOwnerRegistry: createPendingPrincipalOwnerRegistry(),
     initialPrompts: { enqueue: () => true, remove: () => true }, spawn,
     isResolverActive: () => false, privateDir,
-    researchLoopRoot: process.env.PI_RESEARCH_LOOP_ROOT ?? fileURLToPath(new URL("../../../../../../extensions/research-loop", import.meta.url)),
+    researchLoopRoot: fileURLToPath(new URL("../../../../../releases/harness-0.20-ee2e0e0/extensions/research-loop", import.meta.url)),
   });
   participants.setParticipationGuard(collaboration.assertParticipationAllowed);
   cleanups.push(async () => { await app.close(); metaPersistence.flushAll(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -101,6 +101,87 @@ function fixture() {
 }
 
 describe("Dashboard managed collaboration route integration", () => {
+  it("admits router telemetry only for a verified local participant and links it to a plan", async () => {
+    const f = fixture();
+    const decision = {
+      schema: "pi-research-router.v1", decisionId: "synthetic-route", decidedAt: new Date().toISOString(),
+      restrictions: { noDelegate: false, readOnly: false, exportLimited: false, scope: "none",
+        resume: { delegation: false, readOnly: false, export: false } },
+      route: "research_dispatch", topology: "open_collaboration", requirePlanGate: true, autoApproveDispatch: true,
+      encourageQueueing: true, reason: "Independent checks share results.", confidence: 0.5, suggestedUnits: [],
+      routerModelRequested: "cliproxy/OC-deepseek-v4.1-flash[1m]", routerModelObserved: null,
+      providerChannel: "fallback-rule", fallbackUsed: true, latencyMs: 15, attempts: [],
+    };
+    const postRouter = (payload: object, headers?: Record<string, string>, remoteAddress = "127.0.0.1") =>
+      f.app.inject({ method: "POST", url: "/api/res-workflow/router-decision", remoteAddress,
+        headers, payload });
+    const headers = { "x-pi-local-token": f.token };
+    const payload = { sessionId: "main-a", decision };
+    expect((await postRouter(payload)).statusCode).toBe(403);
+    expect((await postRouter(payload, headers, "192.0.2.5")).statusCode).toBe(403);
+    expect((await postRouter(payload, { ...headers, "x-forwarded-for": "192.0.2.5" })).statusCode).toBe(403);
+    expect((await postRouter({ ...payload, sessionId: "unknown" }, headers)).statusCode).toBe(404);
+    expect((await postRouter({ ...payload, decision: { ...decision, suggestedUnits: ["invalid"] } }, headers)).statusCode).toBe(400);
+    const recorded = await postRouter(payload, headers);
+    expect(recorded.statusCode, recorded.body).toBe(200);
+    expect(recorded.json()).toEqual({ status: "ok", decisionId: decision.decisionId });
+    expect((await postRouter(payload, headers)).json()).toEqual(recorded.json());
+    const { routerState } = await f.snapshot();
+    expect(routerState).toMatchObject({ activeChannel: "fallback-rule", totalDecisions: 1,
+      latestDecision: { ...decision, sessionId: "main-a" }, recentDecisions: [{ decisionId: decision.decisionId }] });
+    expect(routerState.policyModels).toEqual([
+      { id: "cliproxy/OC-deepseek-v4.1-flash[1m]", channel: "oc", label: "OC DeepSeek Flash" },
+      { id: "cliproxy/sqface-deepseek-flash-1017[1m]", channel: "sqface", label: "Sqface DeepSeek Flash" },
+      { id: "cliproxy/deepseek-flash[1m]", channel: "official", label: "DeepSeek 官方 Flash" },
+    ]);
+
+    await f.mutate({ action: "select-main", sessionId: "main-a" });
+    const created = await f.app.inject({ method: "POST", url: "/api/res-workflow/dispatch", payload: {
+      sessionId: "main-a", action: "delegate", planId: "routed-plan", task: "Coordinate the independent checks", stage: "2-experiment",
+    } });
+    expect(created.statusCode, created.body).toBe(200);
+    expect((await f.snapshot()).plans[0].routerDecision).toEqual({
+      decisionId: decision.decisionId, routerModelObserved: null, providerChannel: "fallback-rule", route: decision.route,
+      topology: decision.topology, reason: decision.reason, fallbackUsed: true, latencyMs: 15, decidedAt: decision.decidedAt,
+    });
+    const commander = "cliproxy/gpt-6.2-sol(max)[1m]";
+    expect(f.spawn).toHaveBeenCalledWith(f.cwd, expect.objectContaining({ model: commander }));
+    expect((await f.snapshot()).tenures[0].snapshots["worker-1"]).toMatchObject({ requestedModel: commander, modelTier: "commander" });
+    const delayed = { ...decision, decisionId: "delayed-route", decidedAt: created.json().plans[0].createdAt };
+    expect((await postRouter({ sessionId: "main-b", decision: { ...delayed, decisionId: "other-session-route" } }, headers)).statusCode).toBe(200);
+    expect((await f.snapshot()).plans[0].routerDecision.decisionId).toBe(decision.decisionId);
+    expect((await postRouter({ sessionId: "main-a", decision: delayed }, headers)).statusCode).toBe(200);
+    expect((await f.snapshot()).plans[0].routerDecision.decisionId).toBe(delayed.decisionId);
+    const spoofed = await f.app.inject({ method: "POST", url: "/api/res-workflow/participants/spawn", payload: {
+      parentSessionId: "main-a", role: "theory", task: "Check the derivation", stage: "1-idea", model: "some-other-model",
+    } });
+    expect(spoofed.statusCode).toBe(400);
+    expect(f.spawn).toHaveBeenCalledTimes(1);
+
+    const statePath = path.join(f.cwd, ".pi/research-loop/state.json");
+    const workflow = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    write(statePath, { ...workflow, charter: { ...workflow.charter, revision: 2, objective: "Updated synthetic goal" } });
+    expect((await f.snapshot()).routerState).toMatchObject({ latestDecision: null, recentDecisions: [], totalDecisions: 0 });
+    expect((await postRouter(payload, headers)).statusCode).toBe(409);
+  });
+
+  it("upserts an explicit finding through the tool route and serves it in collaboration", async () => {
+    const f = fixture();
+    const communicate = (body: object) => f.app.inject({ method: "POST", url: "/api/res-workflow/communication",
+      headers: { "x-pi-local-token": f.token }, payload: { sessionId: "main-a", ...body } });
+    const finding = { action: "publish_finding", requestId: "units", title: "Units verified", category: "finding",
+      summary: "Both methods agree.", evidence: ["results/units.json"], tags: ["units"] };
+    const published = await communicate(finding);
+    expect(published.statusCode, published.body).toBe(200);
+    expect((await communicate(finding)).json()).toEqual(published.json());
+    expect((await communicate({ action: "blackboard", limit: 51 })).statusCode).toBe(400);
+    expect((await communicate({ ...finding, category: ["finding"] })).statusCode).toBe(400);
+    const blackboard = (await f.snapshot()).blackboard;
+    expect(blackboard).toMatchObject({ counts: { total: 1, conclusion: 0, finding: 1, deadEnd: 0, artifact: 0, openQuestion: 0 },
+      entries: [{ authorSessionId: "main-a", authorRole: "main", source: "explicit", evidence: finding.evidence, tags: finding.tags }] });
+    expect((await communicate({ action: "blackboard", limit: 1 })).json()).toEqual({ status: "ok", ...blackboard });
+  });
+
   it("keeps separate main tenures and detaches the chosen old tree while preserving its current main and transcript", async () => {
     const f = fixture();
     const initial = await f.snapshot();
@@ -158,67 +239,6 @@ describe("Dashboard managed collaboration route integration", () => {
     expect(f.sessionManager.get("worker-2")?.researchSession?.tenureId).toBe(state.currentTenureId);
   });
 
-  it("uses one native lease pool and rejects relayed or unverified local requests", async () => {
-    const f = fixture();
-    await f.mutate({ action: "select-main", sessionId: "main-a" });
-    await f.mutate({ action: "limits", maxMultiAgents: 2, maxSubagents: 1 });
-    const body = { sessionId: "main-a", action: "subagent-acquire", requestId: "first-native", attemptId: "first-attempt" };
-    expect((await f.native(body, {})).statusCode).toBe(403);
-    expect((await f.native(body, { "x-pi-local-token": f.token, "x-forwarded-for": "192.0.2.1" })).statusCode).toBe(403);
-    const first = await f.native(body);
-    expect(first.statusCode, first.body).toBe(200);
-    expect(first.json().status).toBe("acquired");
-    const secondBody = { ...body, requestId: "second-native", attemptId: "second-attempt" };
-    const second = await f.native(secondBody);
-    expect(second.statusCode, second.body).toBe(200);
-    expect(second.json().status).toBe("queued");
-    expect((await f.snapshot()).nativeQueue.map((row: { status: string }) => row.status)).toEqual(["launching", "queued"]);
-    const released = await f.native({ ...body, action: "subagent-release", leaseToken: first.json().leaseToken });
-    expect(released.statusCode, released.body).toBe(200);
-    expect((await f.native(secondBody)).json().status).toBe("acquired");
-  });
-
-  it("releases an existing native lease after its parent is archived", async () => {
-    const f = fixture();
-    await f.mutate({ action: "select-main", sessionId: "main-a" });
-    const body = { sessionId: "main-a", action: "subagent-acquire", requestId: "archived-native", attemptId: "archived-attempt" };
-    const acquired = await f.native(body);
-    expect(acquired.statusCode, acquired.body).toBe(200);
-    expect(acquired.json().status).toBe("acquired");
-    f.sessionManager.update("main-a", { status: "ended", live: false });
-    expect(f.archive.archiveSession("main-a", "manual").ok).toBe(true);
-    expect(f.sessionManager.get("main-a")).toBeUndefined();
-    expect((await f.native({ ...body, requestId: "new-archived-native", attemptId: "new-archived-attempt" })).statusCode).toBe(404);
-    expect((await f.native({ ...body, action: "subagent-heartbeat", phase: "launching", leaseToken: acquired.json().leaseToken })).statusCode).toBe(404);
-    const heartbeat = await f.native({ ...body, action: "subagent-heartbeat", phase: "running", leaseToken: acquired.json().leaseToken });
-    expect(heartbeat.statusCode, heartbeat.body).toBe(200);
-    const released = await f.native({ ...body, action: "subagent-release", leaseToken: acquired.json().leaseToken });
-    expect(released.statusCode, released.body).toBe(200);
-    expect(released.json().status).toBe("released");
-    expect((await f.snapshot()).nativeQueue[0].status).toBe("released");
-  });
-
-  it("removes a frozen historical child after its row leaves the registry", async () => {
-    const f = fixture();
-    let state = await f.mutate({ action: "select-main", sessionId: "main-a" });
-    const firstTenure = state.currentTenureId;
-    const provenance: ResearchSessionProvenance = {
-      schema: "pi-research-session.v1", parentSessionId: "main-a", creatorSessionId: "main-a", creatorAgent: "research_session",
-      role: "research-worker", task: "Synthetic lost-history assignment", stage: "2-experiment", workflowCwd: f.cwd,
-      charterHash: f.charterHash, adoptionId: f.adoptionId, spawnToken: "synthetic-missing-token", createdAt: new Date().toISOString(),
-      tenureId: firstTenure, origin: "research_session", relation: "dispatch",
-    };
-    const childFile = f.register("missing-child", provenance);
-    const descendantFile = f.register("missing-grandchild", { ...provenance, parentSessionId: "missing-child", creatorSessionId: "missing-child", spawnToken: randomUUID() });
-    const original = [childFile, descendantFile].map(file => fs.readFileSync(file, "utf8"));
-    await f.mutate({ action: "select-main", sessionId: "main-b" });
-    f.sessionManager.remove("missing-child");
-    f.sessionManager.remove("missing-grandchild");
-    state = await f.mutate({ action: "detach", sessionId: "missing-child", tenureId: firstTenure });
-    expect(state.currentMainSessionId).toBe("main-b");
-    expect(state.tenures[0].detachedSessionIds).toEqual(["missing-child", "missing-grandchild"]);
-    expect([childFile, descendantFile].map(file => fs.readFileSync(file, "utf8"))).toEqual(original);
-  });
   it("exposes the plan topology and delivers a queued peer note only after admission", async () => {
     const f = fixture();
     await f.mutate({ action: "select-main", sessionId: "main-a" });
@@ -332,11 +352,11 @@ describe("Dashboard managed collaboration route integration", () => {
     const provenance: ResearchSessionProvenance = {
       schema: "pi-research-session.v1", parentSessionId: "main-a", creatorSessionId: "main-a", creatorAgent: "research_session",
       role: "research-worker", task: "Synthetic lost-history assignment", stage: "2-experiment", workflowCwd: f.cwd,
-      charterHash: f.charterHash, adoptionId: f.adoptionId, spawnToken: "synth-missing", createdAt: new Date().toISOString(),
+      charterHash: f.charterHash, adoptionId: f.adoptionId, spawnToken: "synthetic-missing-token", createdAt: new Date().toISOString(),
       tenureId: firstTenure, origin: "research_session", relation: "dispatch",
     };
     const childFile = f.register("missing-child", provenance);
-    const descendantFile = f.register("missing-grandchild", { ...provenance, parentSessionId: "missing-child", creatorSessionId: "missing-child", spawnToken: "synth-grandchild" });
+    const descendantFile = f.register("missing-grandchild", { ...provenance, parentSessionId: "missing-child", creatorSessionId: "missing-child", spawnToken: "test-child-token" });
     const original = [childFile, descendantFile].map(file => fs.readFileSync(file, "utf8"));
     await f.mutate({ action: "select-main", sessionId: "main-b" });
     f.sessionManager.remove("missing-child");

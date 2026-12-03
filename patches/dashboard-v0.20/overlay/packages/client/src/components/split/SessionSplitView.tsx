@@ -15,7 +15,7 @@ import { useEffect, useRef } from "react";
 import { useCanvasTier } from "../../hooks/useCanvasTier.js";
 import { useMobile } from "../../hooks/useMobile.js";
 import { EditorPane } from "../editor-pane/EditorPane.js";
-import { WorkspaceNavigation, WorkspaceTools } from "./WorkspaceNavigation.js";
+import { WorkspaceNavigation } from "./WorkspaceNavigation.js";
 import { SplitWorkspace } from "./SplitWorkspace.js";
 import { useSplitWorkspace } from "./SplitWorkspaceContext.js";
 
@@ -39,7 +39,6 @@ export function SessionSplitView({ chat }: { chat: React.ReactNode }) {
       keepMounted
       replaceChat={tier === "tablet" && split.mode !== "closed"}
     />
-    <WorkspaceTools />
     </div>
   );
 }

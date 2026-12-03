@@ -190,11 +190,11 @@ export function registerSubagentFanout(pi, options = {}) {
   pi.registerTool(tool);
   pi.on('input', (event, ctx) => {
     const state = session(ctx);
-    state.restrictions = mergeDelegationEventRestrictions(state.restrictions, event, true);
+    state.restrictions = mergeDelegationEventRestrictions(state.restrictions, event, true, ctx);
   });
   pi.on('before_agent_start', (event, ctx) => {
     const state = session(ctx);
-    state.restrictions = mergeDelegationEventRestrictions(state.restrictions, event);
+    state.restrictions = mergeDelegationEventRestrictions(state.restrictions, event, false, ctx);
     const selected = event.systemPromptOptions?.selectedTools ?? pi.getActiveTools?.();
     state.hasFanout = Array.isArray(selected) ? selected.includes('subagent_fanout') : options.defaultActive === true;
     state.hasSubagent = Array.isArray(selected) && selected.includes('subagent');

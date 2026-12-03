@@ -1,12 +1,15 @@
-/* Scoped navigation presentation; all theme choices continue to use the
-   existing semantic tokens. No rule changes plugin visibility preferences. */
 .session-nav-shell {
+  --session-nav-row-height: 28px;
   min-width: 0;
   background: var(--bg-secondary);
 }
 
+.session-nav-shell[data-density="comfortable"] {
+  --session-nav-row-height: 30px;
+}
+
 .session-nav-shell [data-testid="header-app-bar"] {
-  min-height: 48px;
+  min-height: 40px;
   gap: 8px;
 }
 
@@ -82,242 +85,223 @@
   border-color: var(--border-subtle);
 }
 
-.session-nav-folder-subbar {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 6px 3px 22px;
-  min-height: 22px;
-  overflow: hidden;
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-
 .session-nav-disclosure {
   display: flex;
   align-items: center;
   gap: 6px;
   width: 100%;
-  min-height: 30px;
-  padding: 4px 2px;
+  min-height: 24px;
+  padding: 2px;
   border-radius: 5px;
   color: var(--text-secondary);
   text-align: left;
-  font-size: 12px;
+  font-size: 11px;
 }
 
-.session-nav-disclosure:hover,
-.session-nav-card-details-toggle:hover {
-  color: var(--accent-text);
+.session-nav-disclosure:hover {
   background: var(--bg-hover);
 }
 
-.session-nav-project-tools-body[hidden],
-.session-nav-card-details[hidden],
 .session-nav-utilities [hidden] {
   display: none;
 }
 
-.session-nav-project-tools-body {
-  padding: 0 2px 8px;
-}
-
+.session-nav-folder,
 .session-nav-groups {
   min-width: 0;
-  max-width: 100%;
 }
 
-.session-nav-folder {
+.session-nav-folder-body {
   min-width: 0;
+  padding-inline-start: 16px;
 }
 
-.session-nav-shell[data-density="compact"] .session-nav-groups {
-  gap: 4px;
-  padding-right: 6px;
+.session-nav-folder-row,
+.session-nav-card {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: var(--session-nav-row-height, 28px);
+  min-width: 0;
+  border-radius: 6px;
+  text-align: start;
 }
 
-.session-nav-folder[data-density="compact"] .session-nav-folder-frame {
-  padding-top: 0;
-}
-
-.session-nav-folder[data-density="compact"] .session-nav-folder-header,
-.session-nav-folder[data-density="compact"] .session-nav-folder-body {
-  border-color: transparent;
-  background: transparent;
-  box-shadow: none;
-  border-radius: 8px;
-}
-
-.session-nav-folder[data-density="compact"] .session-nav-folder-header {
-  padding: 2px 4px;
-  border-radius: 7px;
-  transition: background-color 120ms ease;
-}
-
-.session-nav-folder[data-density="compact"] .session-nav-folder-header:hover {
+.session-nav-folder-row:hover,
+.session-nav-card:hover,
+.session-nav-fold:hover {
   background: var(--bg-hover);
 }
 
-.session-nav-folder[data-density="compact"] .session-nav-folder-parent {
-  display: none;
+.session-nav-folder-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  height: 100%;
+  min-width: 0;
+  padding: 0 7px;
+  border-radius: 6px;
+  color: var(--text-tertiary);
+  text-align: start;
+  cursor: pointer;
+  -webkit-touch-callout: none;
 }
 
-.session-nav-folder[data-density="compact"] .session-nav-folder-name {
-  font-size: 13px;
-  font-weight: 600;
+.session-nav-folder-toggle > svg,
+.session-nav-folder-toggle > :first-child {
+  flex-shrink: 0;
+}
+
+.session-nav-folder-name,
+.session-nav-card-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.session-nav-folder-name {
+  flex: 1;
   color: var(--text-primary);
+  font-weight: 550;
 }
 
-.session-nav-folder[data-density="compact"] .session-nav-folder-billing {
-  justify-content: flex-start;
+.session-nav-folder-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-tertiary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
 }
 
-.session-nav-folder[data-density="comfortable"] .session-nav-card {
-  padding: 7px 22px 7px 10px;
+.session-nav-folder-running::before {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent-blue);
+  content: "";
+}
+
+.session-nav-folder-add {
+  display: inline-grid;
+  flex: 0 0 23px;
+  place-items: center;
+  height: 22px;
+  margin-inline-end: 3px;
+  border-radius: 5px;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+
+.session-nav-folder-add:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface);
+}
+
+.session-nav-folder-add:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .session-nav-folder-row:not(:hover):not(:focus-within) .session-nav-folder-add {
+    opacity: 0;
+  }
 }
 
 .session-nav-card {
-  min-width: 0;
-  min-height: 30px;
-  padding: 4px 22px 4px 8px;
-  border-color: transparent;
-  border-radius: 7px;
-  background: transparent;
+  gap: 6px;
+  padding: 0 7px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  -webkit-touch-callout: none;
+}
+
+.session-nav-card[aria-current="true"] {
   color: var(--text-primary);
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.session-nav-card:hover {
-  background: var(--bg-hover);
-}
-
-.session-nav-card.session-nav-card-selected {
-  border-color: var(--tint-blue-border);
   background: var(--tint-blue-bg);
-  box-shadow: inset 2px 0 0 var(--accent-solid);
-}
-
-.session-nav-card-selected .session-nav-card-title {
-  font-weight: 600;
 }
 
 .session-nav-card:focus-visible {
   outline: 2px solid var(--accent-text);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
-.session-nav-card-title {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12.5px;
-  line-height: 1.35;
+.session-nav-status {
+  display: inline-grid;
+  flex: 0 0 13px;
+  height: 100%;
+  place-items: center;
 }
 
-.session-nav-card .card-edge-trigger {
-  right: 2px;
-  top: 50%;
-  transform: translateY(-50%);
+.session-nav-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
 }
 
-.session-nav-card .card-edge-trigger > button {
-  width: 22px;
-  height: 22px;
-  border-color: transparent;
-  background: transparent;
-  border-radius: 6px;
+.session-nav-status-dot[data-status="running"] {
+  background: var(--accent-blue);
+  animation: session-nav-status-pulse 1.8s ease-in-out infinite;
 }
 
-@media (hover: hover) {
-  .session-nav-folder [data-testid="folder-spawn-session-btn"] {
-    opacity: 0.45;
-    transition: opacity 120ms ease;
-  }
+.session-nav-status-dot[data-status="attention"] {
+  background: var(--accent-orange);
+}
 
-  .session-nav-folder [data-testid="folder-spawn-worktree-btn"],
-  .session-nav-folder [data-testid^="folder-actions-menu-"] {
-    opacity: 0;
-    transition: opacity 120ms ease;
-  }
+.session-nav-status-dot[data-status="error"] {
+  background: var(--status-error);
+}
 
-  .session-nav-folder .session-nav-folder-header:hover [data-testid="folder-spawn-session-btn"],
-  .session-nav-folder .session-nav-folder-header:focus-within [data-testid="folder-spawn-session-btn"],
-  .session-nav-folder .session-nav-folder-header:hover [data-testid="folder-spawn-worktree-btn"],
-  .session-nav-folder .session-nav-folder-header:focus-within [data-testid="folder-spawn-worktree-btn"],
-  .session-nav-folder .session-nav-folder-header:hover [data-testid^="folder-actions-menu-"],
-  .session-nav-folder .session-nav-folder-header:focus-within [data-testid^="folder-actions-menu-"],
-  .session-nav-folder [data-testid^="folder-actions-menu-"][aria-expanded="true"] {
-    opacity: 1;
-  }
+.session-nav-status-dot[data-status="ended"] {
+  opacity: 0.5;
+}
 
-  .session-nav-card .session-nav-card-inline-action {
-    opacity: 0.35;
-    transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
-  }
+@keyframes session-nav-status-pulse {
+  50% { opacity: 0.45; }
+}
 
-  .session-nav-card .card-edge-trigger > button {
-    opacity: 0;
-  }
-
-  .session-nav-card .session-nav-card-details-toggle {
-    opacity: 0.45;
-    transition: opacity 120ms ease;
-  }
-
-  .session-nav-card:hover .card-edge-trigger > button,
-  .session-nav-card:focus-within .card-edge-trigger > button,
-  .session-nav-card .card-edge-trigger > button[aria-expanded="true"],
-  .session-nav-card:hover .session-nav-card-inline-action,
-  .session-nav-card:focus-within .session-nav-card-inline-action,
-  .session-nav-card:hover .session-nav-card-details-toggle,
-  .session-nav-card:focus-within .session-nav-card-details-toggle,
-  .session-nav-card .session-nav-card-details-toggle[aria-expanded="true"] {
-    opacity: 1;
+@media (prefers-reduced-motion: reduce) {
+  .session-nav-status-dot[data-status="running"] {
+    animation: none;
   }
 }
 
-.session-nav-card-details-toggle {
-  display: inline-flex;
+.session-nav-fold {
+  display: flex;
   align-items: center;
-  flex-shrink: 0;
-  min-height: 22px;
-  padding: 0 2px;
-  border-radius: 4px;
+  gap: 5px;
+  width: 100%;
+  min-height: 23px;
+  padding: 0 7px;
+  border-radius: 5px;
+  text-align: start;
   color: var(--text-tertiary);
   font-size: 11px;
 }
 
-.session-nav-card-identities:not(:empty) {
-  margin-top: 3px;
+.session-nav-context-hint {
+  padding: 3px 12px;
+  color: var(--text-tertiary);
+  font-size: 10.5px;
 }
 
-.session-nav-card .session-nav-card-details:not([hidden]) {
-  padding-top: 6px;
-}
-
-.session-nav-card .session-nav-badges > div {
-  margin-top: 4px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-}
-
-.session-nav-card .session-nav-badges > div > span:first-child {
+.session-nav-context-touch {
   display: none;
 }
 
-.session-nav-card [data-testid="process-safety-chip"] {
-  margin-top: 5px;
-  min-height: 28px;
-  padding: 3px 7px;
-  font-size: 11px;
-  font-weight: 500;
-}
+@media (hover: none) {
+  .session-nav-context-mouse {
+    display: none;
+  }
 
-.session-nav-running-controls:empty {
-  display: none;
+  .session-nav-context-touch {
+    display: inline;
+  }
 }
 
 .session-nav-host-resources {
@@ -355,21 +339,8 @@
 @media (pointer: coarse) {
   .session-nav-icon-button,
   .session-nav-density button,
-  .session-nav-disclosure,
-  .session-nav-card-details-toggle,
-  .session-nav-card .card-edge-trigger > button,
-  .session-nav-card [data-testid="process-safety-chip"] {
+  .session-nav-disclosure {
     min-width: 44px;
     min-height: 44px;
-  }
-
-  .session-nav-card {
-    padding-right: 50px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .session-nav-card {
-    transition: none;
   }
 }

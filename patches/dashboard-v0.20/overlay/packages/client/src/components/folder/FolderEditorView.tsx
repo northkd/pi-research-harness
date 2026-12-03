@@ -24,7 +24,7 @@ import { saveSplitState } from "../../lib/layout/split-state.js";
 import { buildFolderHomeUrl } from "../../lib/nav/route-builders.js";
 import { EditorPane } from "../editor-pane/EditorPane.js";
 import { useSplitWorkspace } from "../split/SplitWorkspaceContext.js";
-import { WorkspaceBillingControls, WorkspaceNavigation, WorkspaceTools } from "../split/WorkspaceNavigation.js";
+import { WorkspaceBillingControls, WorkspaceNavigation } from "../split/WorkspaceNavigation.js";
 import { FolderSplitProvider } from "./FolderSplitProvider.js";
 
 interface Props {
@@ -80,7 +80,6 @@ function FolderWorkspaceView({ onOpenConversation }: { onOpenConversation: () =>
       <WorkspaceBillingControls />
     </div>
     <EditorPane workspaceChrome />
-    <WorkspaceTools />
   </div>;
 }
 

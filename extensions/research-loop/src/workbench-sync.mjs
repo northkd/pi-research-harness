@@ -460,27 +460,34 @@ if(!root.execution.observedModel&&typeof parent.model==='string'&&parent.model.t
     }catch(error){runtimeIssues.set(location(scope),error.message==='collector-storage-capacity'?'collector-storage-capacity':'collector-scope-unavailable');options.onError?.('collector-scope-unavailable');}}}
   function readForCaller(binding, sessions) {
     ownsLock();
-    const scope = scopes.find(scope => scope.cwd === binding.cwd && scope.adoptionId === binding.adoptionId && scope.charterHash === binding.charterHash && (binding.ownerKey === undefined || scope.ownerKey === binding.ownerKey));
+    const scope = scopes.find(scope => matchesWorkbenchScope(scope, binding));
     if (!scope) throw Error('collector-scope-not-ready');
     const heartbeatAt = lastSuccessfulTickAt.get(location(scope));
     if (!heartbeatAt) throw Error('collector-no-successful-tick');
     const state = load(scope);
-    const issue = runtimeIssues.get(location(scope));
-    return projectWorkbenchObservation(scope, state, sessions, heartbeatAt, issue ? [issue] : []);
+    if (runtimeIssues.has(location(scope))) state.issues.push(runtimeIssues.get(location(scope)));
+
+    return projectWorkbenchObservation(scope, state, sessions, heartbeatAt);
   }
-  return{tick,readForCaller,heartbeats(){ownsLock();return scopes.flatMap(scope=>{const heartbeatAt=lastSuccessfulTickAt.get(location(scope));return heartbeatAt?[{cwd:scope.cwd,adoptionId:scope.adoptionId,charterHash:scope.charterHash,ownerKey:scope.ownerKey,heartbeatAt}]:[];});},close(){if(closed)return;closed=true;let owned=false;try{ownsLock();owned=true;}catch{}try{fs.closeSync(lockFd);}catch{}if(owned)try{fs.unlinkSync(lock);}catch{}}};
+  function heartbeats() {
+    ownsLock();
+    return scopes.flatMap(scope => {
+      const heartbeatAt = lastSuccessfulTickAt.get(location(scope));
+      const { cwd, ownerKey, adoptionId, charterHash } = scope;
+      return heartbeatAt ? [{ cwd, ownerKey, adoptionId, charterHash, heartbeatAt }] : [];
+    });
+  }
+  return{tick,readForCaller,heartbeats,close(){if(closed)return;closed=true;let owned=false;try{ownsLock();owned=true;}catch{}try{fs.closeSync(lockFd);}catch{}if(owned)try{fs.unlinkSync(lock);}catch{}}};
 }
 
-
-function projectWorkbenchObservation(scope, state, sessions, heartbeatAt, extraIssues = []) {
-  const issues = [...state.issues, ...extraIssues];
+function projectWorkbenchObservation(scope, state, sessions, heartbeatAt) {
   const rows = new Map();
   const provenance = new Map();
   const checkpoints = new Map();
   const usage = emptyUsage();
   const callerSessions = new Map(sessions.map(row => [row.id, row]));
   for (const row of sessions) {
-    if (eligible(row, scope) && (!state.parents[row.id] || state.parents[row.id].identity === parentIdentity(row))) {
+    if (eligible(row, scope)) {
       rows.set(row.id, row);
       const dispatch = dispatchProvenance(row, scope);
       if (dispatch) provenance.set(row.id, dispatch);
@@ -498,7 +505,7 @@ function projectWorkbenchObservation(scope, state, sessions, heartbeatAt, extraI
       checkpoints.set(row.id, checkpoint);
       for (const key of Object.keys(usage)) usage[key] += checkpoint.usage[key];
     } else if (participation(row)) {
-      issues.push('joined-parent-source-not-ready');
+      state.issues.push('joined-parent-source-not-ready');
     }
   }
 
@@ -509,7 +516,7 @@ function projectWorkbenchObservation(scope, state, sessions, heartbeatAt, extraI
   const activeNativeParents = new Set(nativeRecords.filter(record => ACTIVE_SESSIONS.has(record.execution.status)).map(record => record.rootParentId));
   const sessionLimit = MAX_PROJECTED_EXECUTIONS - Math.min(128, nativeRecords.length);
   const parents = selectSessionBranches(rows, provenance, activeNativeParents, scope, sessionLimit);
-  if (parents.size < rows.size) issues.push('parent-projection-capacity');
+  if (parents.size < rows.size) state.issues.push('parent-projection-capacity');
 
   const executions = [];
   const relations = new Map();
@@ -573,8 +580,8 @@ function projectWorkbenchObservation(scope, state, sessions, heartbeatAt, extraI
     adoptionId: scope.adoptionId,
     charterHash: scope.charterHash,
     coverage: {
-      partial: issues.length > 0,
-      reasons: [...new Set(issues)].slice(0, 32),
+      partial: state.issues.length > 0,
+      reasons: [...new Set(state.issues)].slice(0, 32),
       parentSessions: rows.size,
       nativeRuns: executions.filter(execution => execution.kind === 'native-subagent').length,
     },
@@ -587,31 +594,47 @@ function projectWorkbenchObservation(scope, state, sessions, heartbeatAt, extraI
   return { ...content, revision: 'sha256:' + digest(content), updatedAt: state.updatedAt, heartbeatAt };
 }
 
-function checkpointFailure(code){return Object.assign(Error(code),{code,statusCode:503});}
+function matchesWorkbenchScope(scope, binding) {
+  return scope.cwd === binding.cwd && scope.adoptionId === binding.adoptionId && scope.charterHash === binding.charterHash
+    && (binding.ownerKey === undefined || scope.ownerKey === binding.ownerKey);
+}
 
-/** Read an existing collector checkpoint without taking its writer lock or
- * changing permissions, replaying a journal, or creating any filesystem state. */
-export function readWorkbenchSyncCheckpoint(options,binding,sessions) {
-  if(!safeAbsolute(options?.stateDir)||!safeAbsolute(options?.adoptionRoot)||!safeAbsolute(binding?.cwd)||!Array.isArray(sessions))throw checkpointFailure('collector-scope-not-ready');
-  const matches=discoverWorkbenchScopes(options).filter(scope=>scope.cwd===binding.cwd&&scope.adoptionId===binding.adoptionId&&scope.charterHash===binding.charterHash&&(binding.ownerKey===undefined||scope.ownerKey===binding.ownerKey));
-  if(matches.length===0)throw checkpointFailure('collector-scope-not-ready');
-  if(matches.length!==1)throw checkpointFailure('collector-scope-ambiguous');
-  const scope=matches[0],file=path.join(options.stateDir,digest(scope.ownerKey),digest([scope.cwd,scope.adoptionId,scope.charterHash]),'checkpoint.json');
+function checkpointFailure(code) {
+  return Object.assign(new Error(code), { code, statusCode: 503 });
+}
+
+/** Read the committed checkpoint without taking the writer lock or replaying its journal. */
+export function readWorkbenchSyncCheckpoint(options, binding, sessions) {
+  if (!safeAbsolute(options?.stateDir) || !safeAbsolute(options?.adoptionRoot) || !safeAbsolute(binding?.cwd) || !Array.isArray(sessions)) {
+    throw checkpointFailure('collector-scope-not-ready');
+  }
+  const matches = discoverWorkbenchScopes(options).filter(scope => matchesWorkbenchScope(scope, binding));
+  if (!matches.length) throw checkpointFailure('collector-scope-not-ready');
+  if (matches.length !== 1) throw checkpointFailure('collector-scope-ambiguous');
+  const [scope] = matches;
+  const file = path.join(options.stateDir, digest(scope.ownerKey), digest([scope.cwd, scope.adoptionId, scope.charterHash]), 'checkpoint.json');
   let state;
-  for(let attempt=0;attempt<2;attempt++){
-    try{
-      const info=fs.lstatSync(file);
-      if(!info.isFile()||info.isSymbolicLink()||info.nlink!==1||info.uid!==process.getuid()||(info.mode&0o777)!==0o600)throw checkpointFailure('collector-checkpoint-invalid');
-      state=json(file,16*1024*1024);break;
-    }catch(error){
-      if(error.code==='ENOENT')throw checkpointFailure('collector-no-successful-tick');
-      if(error.message==='source-changed'&&attempt===0)continue;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const info = fs.lstatSync(file);
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.uid !== process.getuid() || (info.mode & 0o777) !== 0o600) {
+        throw checkpointFailure('collector-checkpoint-invalid');
+      }
+      state = json(file, 16 * 1024 * 1024);
+      break;
+    } catch (error) {
+      if (error.code === 'ENOENT') throw checkpointFailure('collector-no-successful-tick');
+      if (error.message === 'source-changed' && attempt === 0) continue;
       throw checkpointFailure('collector-checkpoint-invalid');
     }
   }
-  if(!state||state.schema!=='pi-workbench-sync-checkpoint.v1'||!object(state.scope)||['cwd','ownerKey','adoptionId','charterHash'].some(key=>state.scope[key]!==scope[key])||!object(state.parents)||!object(state.native)||!Array.isArray(state.actions)||!Array.isArray(state.issues)||state.issues.some(issue=>typeof issue!=='string')||!iso(state.updatedAt))throw checkpointFailure('collector-checkpoint-invalid');
-  const heartbeatAt=options.heartbeatAt===undefined?state.updatedAt:iso(options.heartbeatAt);
-  if(!heartbeatAt)throw checkpointFailure('collector-no-successful-tick');
-  try{return projectWorkbenchObservation(scope,state,sessions,heartbeatAt);}
-  catch{throw checkpointFailure('collector-checkpoint-invalid');}
+  if (state?.schema !== 'pi-workbench-sync-checkpoint.v1' || !object(state.scope) || !matchesWorkbenchScope(state.scope, scope)
+      || !object(state.parents) || !object(state.native) || !Array.isArray(state.actions)
+      || !Array.isArray(state.issues) || state.issues.some(issue => typeof issue !== 'string') || !iso(state.updatedAt)) {
+    throw checkpointFailure('collector-checkpoint-invalid');
+  }
+  const heartbeatAt = options.heartbeatAt === undefined ? state.updatedAt : iso(options.heartbeatAt);
+  if (!heartbeatAt) throw checkpointFailure('collector-no-successful-tick');
+  try { return projectWorkbenchObservation(scope, state, sessions, heartbeatAt); }
+  catch { throw checkpointFailure('collector-checkpoint-invalid'); }
 }

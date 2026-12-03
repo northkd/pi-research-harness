@@ -67,14 +67,14 @@ function safeFile(file, home, maximum) {
   return fs.readFileSync(file, 'utf8');
 }
 
-/** Read a small JSON response without letting an endpoint exhaust memory. */
-export async function readBoundedJson(response, maximum = MAX_RESPONSE_BYTES) {
+/** Read a small response without letting an endpoint exhaust memory. */
+export async function readBoundedText(response, maximum = MAX_RESPONSE_BYTES) {
   const declared = Number(response?.headers?.get?.('content-length'));
   if (Number.isFinite(declared) && declared > maximum) throw new Error('response-too-large');
   if (!response?.body || typeof response.body.getReader !== 'function') {
     const raw = await response.text();
     if (Buffer.byteLength(raw, 'utf8') > maximum) throw new Error('response-too-large');
-    return JSON.parse(raw);
+    return raw;
   }
   const reader = response.body.getReader();
   const chunks = [];
@@ -94,7 +94,11 @@ export async function readBoundedJson(response, maximum = MAX_RESPONSE_BYTES) {
   } finally {
     try { reader.releaseLock?.(); } catch { /* no-op */ }
   }
-  return JSON.parse(Buffer.concat(chunks.map(bytes => Buffer.from(bytes)), total).toString('utf8'));
+  return Buffer.concat(chunks.map(bytes => Buffer.from(bytes)), total).toString('utf8');
+}
+
+export async function readBoundedJson(response, maximum) {
+  return JSON.parse(await readBoundedText(response, maximum));
 }
 
 /**
@@ -158,16 +162,18 @@ export function buildResearchSessionPrompt(provenance, taskContext) {
     ids.length ? `Direct dependency IDs: ${ids.join(', ')}` : '',
     'First call research_dispatch action="status". Retrieve dependency receipts with action="status", view="detail", taskId="<dependency-id>", offset=0; read further pages only as needed. Dependency summaries and evidence bodies are deliberately not copied into this prompt.',
     'Use research_communication pending for formal parent/child messages. Send kind=request to your parent for help and reply to exact child requests. contact_supervisor serves ordinary subagents, not this formal parent link.',
-    'research_dispatch status also exposes a bounded peers roster for your own plan. Same-plan communication requires the same dispatchId, direct parent, tenure and verified workbench scope. Address an in_progress peer by sessionId or taskId; reply to its exact request messageId.',
+    'research_dispatch status shows the peers roster for your plan. Address an in_progress peer by sessionId or unambiguous taskId. Use crossPlan:true for a peer on another plan in the same verified workflow.',
     'For a queued peer, send only progress or decision to its taskId as an asynchronous memo; delivery waits for its scheduled startup without waking it or changing queue order. Requests to queued peers are refused. Ended peers are off-limits; escalate unresolved questions to parent.',
-    'Use to="peers" only with send and kind=progress or decision for a same-plan broadcast. A pair may exchange at most 8 direct peer messages (4 rounds); then escalate to parent. peerSettled requests remain visible for escalation and release retirement waits. Peer messages grant no task assignment, scope or permission expansion.',
+    'Broadcast progress or decisions with to="peers" for your plan or to="all-peers" for the verified workflow. Reply to the exact request messageId. Escalate unresolved peerSettled requests to parent. Keep communication within existing assignments and permissions.',
+    'Read shared findings with research_communication action="blackboard". Use action="publish_finding" to share important conclusions, findings, dead ends, artifacts and open questions with evidence references.',
     'Own subsequent decomposition of this approved branch. Schedule your own bounded children with research_dispatch plan; ordinary in-scope decomposition needs no repeated lead/user approval. Send cross-branch decisions and additional permission needs to the parent.',
     dispatcherAssigned
-      ? 'Declared structured tasks are automatically scheduled. Coordinate their receipts instead of redoing the work. For several separable items submit a plan; for one indivisible item record atomic with a concrete reason. Leaf roles cannot delegate.'
+      ? 'Declared structured tasks are automatically scheduled. Coordinate their receipts. Submit a plan for separable work. Use atomic with a concrete reason when Plan-First requires a decision for an indivisible task. Leaf roles cannot delegate.'
       : 'This is a direct research_session. If verified status has no dispatcher assignment, execute the original bounded task without inventing an assignment or an atomic reason. Declared child tasks, if present, are scheduled automatically; coordinate their receipts.',
     dispatcherAssigned
-      ? 'Use research_loop to record actual evidence. Finish an assigned task with research_dispatch report (completed, failed or blocked), a short summary and relative evidence paths. Wait for your own children and independent checks before claiming completion. HARD RULE: when encountering missing permissions, coordination questions, or temporary/recoverable blockers (memory/resource/dispatcher hiccups), send research_communication (action="send", kind="request", to="parent") and pause your turn to wait for parent resolution — NEVER prematurely report blocked to settle the assignment while waiting on parent. Publication, provider access and workspace limits remain unchanged.'
-      : 'Use research_loop to record actual evidence. With no dispatcher assignment, report your actual completed/partial/blocked/failed result using research_communication report with a stable requestId and evidence references. HARD RULE: when encountering missing permissions, coordination questions, or temporary/recoverable blockers, send research_communication (action="send", kind="request", to="parent") and remain active awaiting parent reply — do NOT prematurely settle with blocked. HANDOFF files may remain evidence artifacts; do not rely on project-specific watchers or retry research_dispatch report after assignment-not-found. Wait for your own children and checks. Delivery, scientific acceptance and native process exit are separate. Publication, provider access and workspace limits remain unchanged.',
+      ? 'Use research_loop to record actual evidence. Finish an assigned task with research_dispatch report (completed, failed or blocked), a short summary and relative evidence paths. Wait for your own children and independent checks before claiming completion.'
+      : 'Use research_loop to record actual evidence. With no dispatcher assignment, report your actual completed/partial/blocked/failed result using research_communication report with a stable requestId and evidence references. Attach HANDOFF files as evidence when relevant and wait for your own children and checks.',
+    'For missing permissions, coordination questions or recoverable blockers, send research_communication action="send", kind="request", to="parent". Keep the assignment active until parent replies before submitting a blocked report. Follow publication, provider access and workspace limits.',
     'Prefer research_communication report for assigned results too; the host forwards terminal reports to the real dispatcher assignment. No result receipt proves scientific acceptance or process exit.',
   ].filter(Boolean).join('\n');
   const task = String(provenance.task ?? '');
@@ -205,7 +211,7 @@ export function createResearchSessionTool(pi, options = {}) {
     const id = ctx?.sessionManager?.getSessionId?.(), text = input ? event?.text : event?.prompt;
     if (!id || typeof text !== 'string') return;
     if (!restrictions.has(id) && restrictions.size >= 128) restrictions.delete(restrictions.keys().next().value);
-    restrictions.set(id, mergeDelegationEventRestrictions(restrictions.get(id), event, input));
+    restrictions.set(id, mergeDelegationEventRestrictions(restrictions.get(id), event, input, ctx));
   };
   if (typeof pi?.on === 'function') {
     pi.on('before_agent_start', (event, ctx) => rememberRestrictions(event, ctx));

@@ -2,6 +2,7 @@
 import { inspectWorkbenchRecordContext, requireWorkbenchRecordContext } from './workbench-context.mjs';
 import { readBoundedJson, readDashboardLocalAuth, RESEARCH_DISPATCH_TASK_SCHEMA, RESEARCH_SESSION_STAGES } from './workbench-session-tool.mjs';
 import { mergeDelegationEventRestrictions } from './delegation-policy.mjs';
+import { getActiveRouterDecision } from './dispatch-router-state.mjs';
 import { projectDispatchContext } from './dispatch-context.mjs';
 
 const SAFE_READS = new Set(['read', 'grep', 'find', 'ls', 'web_search', 'fetch_content']);
@@ -17,6 +18,9 @@ const result = (value, error = false) => ({ content: [{ type: 'text', text: JSON
 const blocked = code => result({ status: 'blocked', tool: 'research_dispatch', error: code }, true);
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const APPROVAL_ENTRY = 'research-dispatch-scope-approval';
+const routerDecisionFor = ctx => getActiveRouterDecision(ctx?.sessionManager?.getSessionId?.());
+const skipsPlanGate = (ctx, snapshot) => snapshot?.status === 'ok' && snapshot.declaredTasks === 0
+  && routerDecisionFor(ctx)?.requirePlanGate === false;
 const approvalScope = (ctx, joined) => JSON.stringify([
   ctx?.cwd ?? joined.cwd ?? null, joined.ownerKey ?? null, joined.sessionId, joined.adoptionId, joined.charterHash,
 ]);
@@ -186,6 +190,8 @@ export function createResearchDispatchClient(options = {}) {
 export function registerWorkbenchDispatchTool(pi, options = {}) {
   const request = options.request ?? createResearchDispatchClient(options);
   const readContext = options.readContext ?? (ctx => requireWorkbenchRecordContext(ctx, options.contextOptions, 'research-dispatch-session-not-joined'));
+  const requiresManualConfirm = () => options.requireManualConfirm === true
+    || (options.env ?? process.env).PI_RESEARCH_REQUIRE_DISPATCH_CONFIRM === '1';
   const states = new Map();
   const pendingApprovals = new Map();
   function state(ctx) {
@@ -200,7 +206,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
   async function confirmScope(ctx, joined, scope, body, signal, local) {
     const cwd = joined.cwd;
     let source = savedScopeApproval(ctx, scope) ? 'saved' : undefined;
-    if (!source) {
+    if (!source && !requiresManualConfirm()) {
       const previous = successfulNativePlans(ctx);
       if (previous.size) {
         // Recover a native success only if its plan still belongs to this scope.
@@ -232,16 +238,16 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
   }
   const tool = {
     name: 'research_dispatch', label: 'Research task executor',
-    description: 'Schedule an explicit approved research task plan. The lead decomposes the initial scope and obtains user confirmation; branch owners autonomously plan their later children within that scope. plan schedules a dependency graph of 1-64 tasks. delegate optionally introduces a coordinator when useful. pause stops new launches while in-flight work finishes; resume restarts that queue. Reports, scientific acceptance and process exit stay separate.',
-    promptSnippet: 'The lead confirms the initial plan once; branch owners schedule later work and use research_communication for durable help and results.',
+    description: 'Schedule a research task plan within the confirmed workbench scope. plan schedules a dependency graph of 1-64 tasks. delegate introduces a coordinator when useful. The tool handles dispatch confirmation when configured. pause stops new launches while in-flight work finishes. resume restarts the queue.',
+    promptSnippet: 'Submit decomposed research work within the confirmed scope. Use research_communication for durable help and results.',
     promptGuidelines: [
       'Batch-First: for two or more independent files, directories, logs, scripts or review angles, use subagent_fanout for one same-role batch. It selects the tier model and bounds concurrency by available memory. Native subagent({ workflow: "parallel", args: { tasks } }) also supports parallel work. Substantive code edits trigger a background read-only reviewer at settlement.',
-      'The lead is the user-facing research owner. Decompose the initial work, present it for confirmation, then submit plan. Do not insert a mandatory coordinator between the lead and branches.',
-      'Submit the initial plan directly: this tool owns the one native confirmation for the frozen goal. Do not ask_user to confirm the same plan beforehand. Later in-scope plans, replacements and branch decomposition reuse that goal approval, including after reload.',
+      'The lead is the user-facing research owner. Submit the initial decomposition directly through plan. The tool prompts once for the frozen goal when manual confirmation is configured.',
+      'Queue fine-grained scientific tasks and let the host schedule them as capacity frees up. A coordinator is optional.',
       'Branch owners choose subsequent decomposition and roles within their inherited task and permissions; do not send each ordinary child launch back to the user or lead for approval.',
       'The initial decomposition names branch responsibilities and outputs. Leave later in-scope decomposition to each branch; reserve no-nesting instructions for genuinely indivisible leaves instead of applying them to every branch.',
       'For a collaborator with several separable jobs, call plan before bulk implementation. Use stable planId for retries.',
-      'For one indivisible assignment, call atomic with a concrete reason; do not create artificial empty subtasks.',
+      'For a direct turn with zero declared tasks, proceed without atomic. When Plan-First requires a decision for an indivisible assignment, record atomic with a concrete reason.',
       'Call status before work. Detailed task/receipt data is paged: use view:detail with planId and taskId, a direct dependency taskId, or taskId:self for the original assignment; continue at nextOffset with the same recordHash until complete when the full brief is required.',
       'Dispatch runs autonomously. Wait for task/plan completion or actionable exception notifications instead of repeated status/resource polling or duplicate exploration. Verify the referenced evidence before scientific acceptance. The lead decides scope and unresolved questions; branch owners handle their detailed execution and evidence review.',
       'Default replies contain bounded summaries and evidence references, never whole child transcripts. Unchanged status is acknowledged briefly; refresh:true returns the current summary after compaction if needed.',
@@ -274,6 +280,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
     async execute(_id, params, signal, _update, ctx) {
       if (['plan', 'delegate', 'resume', 'reopen'].includes(params?.action) && state(ctx)?.restrictions?.blocked) return blocked('research-dispatch-user-restricted');
       // Only schema fields are forwarded; runtime identity always wins.
+      // Router decisions use the separate telemetry endpoint.
       const body = {};
       const fields = params?.action === 'delegate' ? ['action', 'planId', 'task', 'stage']
         : params?.action === 'reopen' ? ['action', 'planId', 'taskId', 'reason', 'summary']
@@ -288,7 +295,9 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
             return blocked('research-dispatch-session-not-joined');
           }
           expectedScope = approvalScope(ctx, joined);
-          if (!ID.test(joined.researchSession?.parentSessionId ?? '')) {
+          const autoApprove = !requiresManualConfirm()
+            && (routerDecisionFor(ctx)?.autoApproveDispatch === true || options.smoothAutoApprove === true);
+          if (!autoApprove && !ID.test(joined.researchSession?.parentSessionId ?? '')) {
             local.approvedScopes ??= new Set();
             if (!local.approvedScopes.has(expectedScope)) {
               let pending = pendingApprovals.get(expectedScope);
@@ -315,6 +324,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
         const snapshot = await request(ctx, body, signal, expectedScope), local = state(ctx);
         if (local) { local.joinedOnce = true; local.managed = snapshot.collaborator || snapshot.plans?.length > 0; if (params.action === 'report') local.reportReminders = 0; }
         const projection = projectDispatchContext(snapshot, params);
+        if (params.action === 'status' && params.view !== 'detail' && skipsPlanGate(ctx, snapshot)) projection.decisionRequired = false;
         if (params.action === 'status' && params.view !== 'detail' && !local?.restrictions?.readOnly
             && isDirectResearchWorker(await readContext(ctx), snapshot, ctx?.sessionManager?.getSessionId?.())) {
           projection.executionMode = 'direct-worker';
@@ -340,9 +350,20 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
   };
   pi.registerTool(tool);
   if (typeof pi.on !== 'function') return tool;
+  async function syncSchedulingRestrictions(ctx, local, previouslyBlocked) {
+    const blockedNow = local.restrictions?.blocked === true;
+    if (previouslyBlocked === blockedNow) return;
+    try { await request(ctx, { action: blockedNow ? 'pause' : 'resume' }); }
+    catch { /* Keep the textual restriction even without a verified running schedule. */ }
+  }
   pi.on('before_agent_start', (event, ctx) => {
     const local = state(ctx);
-    if (local) { local.reads = 0; local.lastSummary = undefined; local.restrictions = mergeDelegationEventRestrictions(local.restrictions, event); }
+    if (!local) return;
+    const previouslyBlocked = local.restrictions?.blocked === true;
+    local.reads = 0;
+    local.lastSummary = undefined;
+    local.restrictions = mergeDelegationEventRestrictions(local.restrictions, event, false, ctx);
+    if (routerDecisionFor(ctx)) return syncSchedulingRestrictions(ctx, local, previouslyBlocked);
   });
   pi.on('input', async (event, ctx) => {
     const local = state(ctx);
@@ -351,12 +372,8 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
       local.userAcceptedStopAt = Date.now();
     }
     const previouslyBlocked = local.restrictions?.blocked === true;
-    local.restrictions = mergeDelegationEventRestrictions(local.restrictions, event, true);
-    if (!previouslyBlocked && local.restrictions?.blocked) {
-      try { await request(ctx, { action: 'pause' }); } catch { /* No active verified plan; preserve the textual stop. */ }
-    } else if (previouslyBlocked && !local.restrictions?.blocked) {
-      try { await request(ctx, { action: 'resume' }); } catch { /* Restore only existing own plans, never a new task. */ }
-    }
+    local.restrictions = mergeDelegationEventRestrictions(local.restrictions, event, true, ctx);
+    await syncSchedulingRestrictions(ctx, local, previouslyBlocked);
   });
   pi.on('tool_call', async (event, ctx) => {
     if (!event?.toolName || event.toolName === 'research_dispatch' || event.toolName === 'research_communication' || SUBAGENT_TOOLS.has(event.toolName)) return;
@@ -385,8 +402,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
       if (!SAFE_READS.has(event.toolName) && !readOnlyCoordination) return { block: true,
         reason: 'This assignment inherits a read-only constraint. Use read-only tools or linked research_session/research_dispatch children, which inherit the same constraint. Do not write project files, execute shell commands or use an unverified delegation path.' };
     }
-    // Only true read tools get a small planning window. A shell cannot masquerade
-    // as a safe read; simple one-item work uses a recorded atomic decision.
+    // Only true read tools get the planning window before verified status.
     if (SAFE_READS.has(event.toolName) && ++local.reads <= 3) return;
     let snapshot;
     try { snapshot = await request(ctx, { action: 'status' }); }
@@ -403,6 +419,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
       return { block: true, reason: 'Required child work remains pending. Collect its actual evidence before publication.' };
     }
     if (!coordination && !isDirectResearchWorker(joined, snapshot, ctx?.sessionManager?.getSessionId?.())
+        && !skipsPlanGate(ctx, snapshot)
         && ((snapshot.declaredTasks > 0 && !snapshot.plans?.length) || snapshot.decisionRequired)) {
       return { block: true, reason: 'Before bulk work, hand off the goal with research_dispatch delegate or submit an already decomposed plan. For one genuinely indivisible assignment, call atomic with a concrete reason. A supplied structured task list cannot be replaced by atomic execution.' };
     }

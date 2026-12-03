@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { registerWorkbenchDispatchTool } from '../../../research-loop/src/workbench-dispatch-tool.mjs';
+import { registerWorkbenchDispatchTool } from '../../../releases/harness-0.20-ee2e0e0/extensions/research-loop/src/workbench-dispatch-tool.mjs';
 import { createResearchDispatchService, createResearchDispatchStore } from '../research-dispatch-service.mjs';
 
 const scope = { cwd: '/synthetic/project', ownerKey: 'owner', adoptionId: 'adopt-' + 'a'.repeat(24), charterHash: 'sha256:' + 'b'.repeat(64) };

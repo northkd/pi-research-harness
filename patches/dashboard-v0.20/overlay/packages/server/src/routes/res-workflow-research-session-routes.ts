@@ -145,7 +145,7 @@ export interface ResearchSessionRouteDeps {
   pendingPluginRefRegistry: Pick<PendingPluginRefRegistry, "file" | "remove">;
   pendingPrincipalOwnerRegistry: Pick<PendingPrincipalOwnerRegistry, "file" | "remove">;
   initialPrompts: ResearchSessionInitialPromptRegistry;
-  spawn(cwd: string, options: { spawnToken: string; strategy?: SpawnStrategy }): Promise<SpawnResult>;
+  spawn(cwd: string, options: Pick<SessionOptions, "model" | "strategy"> & { spawnToken: string }): Promise<SpawnResult>;
   resumeSession?(session: { id: string; cwd: string; sessionFile?: string }, options?: { spawnToken?: string }): Promise<SpawnResult>;
   isSessionProcessGone?(sessionId: string): boolean;
   spawnStrategy?(): SpawnStrategy;
@@ -249,6 +249,7 @@ export function registerResWorkflowResearchSessionRoutes(fastify: FastifyInstanc
     pendingPluginRefRegistry: deps.pendingPluginRefRegistry,
     pendingPrincipalOwnerRegistry: deps.pendingPrincipalOwnerRegistry,
     initialPrompts: deps.initialPrompts,
+    researchLoopRoot: deps.researchLoopRoot,
     spawn: deps.spawn,
     resumeSession: deps.resumeSession,
     isSessionProcessGone: deps.isSessionProcessGone,
@@ -356,6 +357,13 @@ export function registerResWorkflowResearchSessionRoutes(fastify: FastifyInstanc
     () => services.communication.handle({ body: request.body, ...actor(request) })));
   fastify.post("/api/res-workflow/dispatch", guarded, (request, reply) => handle(reply, "research-dispatch-unavailable",
     () => services.dispatch.handle({ body: request.body, ...actor(request) })));
+  fastify.post("/api/res-workflow/router-decision", { ...guarded, bodyLimit: 32 * 1024 }, (request, reply) =>
+    handle(reply, "research-router-unavailable", async () => {
+      if (!isGenuinelyLocal(request.ip, request.headers) || !hasLocalCredential(request.headers)) {
+        throw new ResearchSessionError(403, "research-router-local-credential-required");
+      }
+      return services.router.handle({ body: request.body, ...actor(request) });
+    }));
   fastify.post("/api/res-workflow/participants/spawn", guarded, (request, reply) => handle(reply, "research-session-unavailable",
     () => services.sessions.create({ body: request.body, ...actor(request) })));
 

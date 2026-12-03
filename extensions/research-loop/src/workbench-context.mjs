@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { buildDelegationGuidance, mergeDelegationEventRestrictions } from './delegation-policy.mjs';
+import { getActiveRouterDecision } from './dispatch-router-state.mjs';
 import { readResearchCharterBinding } from './charter-binding.mjs';
 import { researchHostPaths } from './research-host-paths.mjs';
 
@@ -269,11 +270,12 @@ export function buildWorkbenchRecordProtocol(context, memory = context?.memory ?
     selectedTools: options.selectedTools,
     restrictions: options.restrictions,
     env: options.env,
+    routerDecision: options.routerDecision,
   });
 
   return [
     'This Pi session is joined to the confirmed res-workflow research workbench.',
-    'The lead is the single user-facing research owner: submit the initial decomposition directly through research_dispatch, which owns the one native confirmation for this frozen goal. Do not pre-confirm the same plan with ask_user. Main and branch owners arrange later in-scope tasks without repeated approval; retain the goal approval across reload. Use the native task graph and durable research_communication channel, with no mandatory coordinator. Return to the user for genuinely new scope/authority or an unresolved ownership decision, and reuse a decision already given.',
+    'The lead submits the initial decomposition through research_dispatch, which handles any configured confirmation for the frozen goal. Main and branch owners arrange later in-scope tasks through the native task graph and use research_communication for coordination. Return to the user for new scope, new authority or an unresolved ownership decision.',
     'Plan by scientific need and dependency, independently of available hardware slots. Defaults in a managed workbench are four concurrent Multi sessions from the main and three child slots per Multi. Submit excess items to the durable queue for automatic refill. Beyond 64 items retain the full worklist and continue with dependency-safe plans and distinct stable planIds after the prior plan settles.',
     'The host schedules and monitors workers. Routine progress stays in host records; task/plan completion and actionable exceptions notify the lead. While waiting, end the turn or do independent authorized research instead of polling statuses/resources or reading harness implementation. On delivery, verify the referenced evidence and scientific coverage; completion alone is not acceptance. Escalate a platform fault with its concise error rather than turning the research session into harness maintenance.',
     `Verified current record context: ${JSON.stringify(recordContext)}`,
@@ -307,7 +309,7 @@ const restrictionBySession = new Map();
 function restrictionsFor(event, ctx, input = false) {
   const sessionId = ctx?.sessionManager?.getSessionId?.();
   if (typeof sessionId !== 'string' || !sessionId) return undefined;
-  const restrictions = mergeDelegationEventRestrictions(restrictionBySession.get(sessionId), event, input);
+  const restrictions = mergeDelegationEventRestrictions(restrictionBySession.get(sessionId), event, input, ctx);
   if (!restrictionBySession.has(sessionId) && restrictionBySession.size >= 64) restrictionBySession.delete(restrictionBySession.keys().next().value);
   restrictionBySession.set(sessionId, restrictions);
   return restrictions;
@@ -342,6 +344,7 @@ export function registerWorkbenchContext(pi, options = {}) {
         selectedTools: opts.selectedTools,
         restrictions: restrictionsFor(event, ctx),
         env: options.env,
+        routerDecision: getActiveRouterDecision(context.sessionId),
       });
     } catch { /* Missing, revoked, changed or partially written records do not abort Pi. */ }
     return undefined;

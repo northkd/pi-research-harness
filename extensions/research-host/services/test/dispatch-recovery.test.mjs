@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createResearchDispatchService, RESEARCH_DISPATCH_LIMITS } from '../research-dispatch-service.mjs';
 import { ResearchSessionError } from '../research-session-service.mjs';
-import { projectDispatchContext } from '../../../research-loop/src/dispatch-context.mjs';
-import { mergeDelegationEventRestrictions } from '../../../research-loop/src/delegation-policy.mjs';
+import { projectDispatchContext } from '../../../releases/harness-0.20-ee2e0e0/extensions/research-loop/src/dispatch-context.mjs';
+import { mergeDelegationEventRestrictions } from '../../../releases/harness-0.20-ee2e0e0/extensions/research-loop/src/delegation-policy.mjs';
 
 const scope = { cwd: '/synthetic/project', ownerKey: 'owner', adoptionId: 'adopt-' + 'a'.repeat(24), charterHash: 'sha256:' + 'b'.repeat(64) };
 function fixture(overrides = {}) {

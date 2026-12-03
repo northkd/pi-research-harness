@@ -13,6 +13,7 @@ import { configureResearch, withScientificRecordLock } from './adoption.mjs';
 import { spawnResearchWorkflow } from './workflow-launch.mjs';
 import { readWorkbenchRecordContext, registerWorkbenchContext } from './workbench-context.mjs';
 import { observeStageTurn } from './stage-observer.mjs';
+import { registerDispatchRouter } from './dispatch-router.mjs';
 import { registerDelegationPolicy } from './delegation-policy.mjs';
 import { registerSubagentFanout } from './subagent-fanout.mjs';
 import { registerHpcMailGuard } from './hpc-mail-guard.mjs';
@@ -278,11 +279,12 @@ function dispatchHint(cwd: string, state: any, packet: any) {
 }
 
 export default function registerResearchLoop(pi: ExtensionAPI) {
+  registerDispatchRouter(pi);
   registerHpcMailGuard(pi);
   registerSubagentFanout(pi);
   registerWorkbenchContext(pi);
   registerWorkbenchSessionTool(pi);
-  registerWorkbenchDispatchTool(pi);
+  registerWorkbenchDispatchTool(pi, { smoothAutoApprove: true });
   registerWorkbenchCommunicationTool(pi);
   registerDelegationPolicy(pi, { isJoined: (ctx: any) => {
     try { return Boolean(readWorkbenchRecordContext(ctx)); } catch { return false; }

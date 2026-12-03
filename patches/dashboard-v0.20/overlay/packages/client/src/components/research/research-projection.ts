@@ -1,5 +1,5 @@
 import type { ResearchWorkbenchObservation, ResearchWorkbenchRelation, ResearchWorkbenchExecution } from "@blackbelt-technology/pi-dashboard-shared/research-workbench.js";
-import { deriveResearchSessionRelations, projectResearchSession, type ResearchSessionProvenance } from "@blackbelt-technology/pi-dashboard-shared/research-session.js";
+import { deriveResearchSessionRelations, projectResearchSession, type ResearchModelTier, type ResearchSessionProvenance } from "@blackbelt-technology/pi-dashboard-shared/research-session.js";
 import { projectSessionCreation, sessionProvenanceMatchesCwd } from "@blackbelt-technology/pi-dashboard-shared/session-creation.js";
 
 export const RESEARCH_STAGE_IDS = ["1-idea", "2-experiment", "3-review", "4-summary", "5-writing"] as const;
@@ -45,6 +45,8 @@ export interface ResearchExecution extends Omit<ResearchWorkbenchExecution, "kin
   workflowRunId?: string; workflowKey?: string; summary?: string; evidence: string[];
   workflowStatus?: string;
   observedAt?: string;
+  requestedModel?: string;
+  modelTier?: ResearchModelTier;
 }
 export interface ConfiguredRole { name: string; skills: string[]; note?: string; model?: string }
 export type ResearchExecutionOriginKind = "user-created" | "workflow-created" | "lead-agent-created" | "unknown";

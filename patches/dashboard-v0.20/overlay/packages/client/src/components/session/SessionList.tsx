@@ -1,4 +1,4 @@
-import { SidebarFolderSectionSlot, SlotPill, useFolderMenuRefreshRunner } from "@blackbelt-technology/dashboard-plugin-runtime";
+import { SidebarFolderSectionSlot, useFolderMenuRefreshRunner } from "@blackbelt-technology/dashboard-plugin-runtime";
 import { Confirm } from "@blackbelt-technology/pi-dashboard-client-utils/Confirm";
 import { FolderBillingCost } from "@blackbelt-technology/pi-dashboard-speed-plugin";
 import type { ArchivedSessionSummary } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
@@ -7,16 +7,18 @@ import type { GroupByMode, GroupByPrefs, LaneId, StatusLaneId } from "@blackbelt
 import type { CommandInfo, DashboardSession, ImageContent, OpenSpecData, OpenSpecGroup } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { DndContext, type DragEndEvent, type DragOverEvent, type DragStartEvent, MeasuringStrategy, PointerSensor, TouchSensor, useSensor, useSensors } from "@dnd-kit/core";
 import { arrayMove, SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { mdiArchiveOutline, mdiBroom, mdiChevronDown, mdiChevronRight, mdiChevronUp, mdiClipboardCheckOutline, mdiClose, mdiCog, mdiConsoleLine, mdiFileDocumentOutline, mdiFlaskOutline, mdiFolder, mdiFolderOpen, mdiPin, mdiPlus, mdiPuzzleOutline, mdiRefresh, mdiSourceBranch, mdiTextBoxCheckOutline, mdiViewGridPlus } from "@mdi/js";
+import { mdiArchiveOutline, mdiBroom, mdiChevronDown, mdiChevronRight, mdiClipboardCheckOutline, mdiClipboardTextOutline, mdiClose, mdiCog, mdiConsoleLine, mdiCurrencyCny, mdiFileDocumentOutline, mdiFlaskOutline, mdiFolderOutline, mdiFolderOpenOutline, mdiPin, mdiPlus, mdiPuzzleOutline, mdiRefresh, mdiSourceBranch, mdiSourceBranchPlus, mdiTextBoxCheckOutline, mdiViewGridPlus } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "wouter";
+import { useAcpAgents } from "../../hooks/useAcpAgents.js";
 import { ARCHIVE_PAGE_SIZE, useArchivedSessions } from "../../hooks/useArchivedSessions.js";
 import { useFlipOnLaneChange } from "../../hooks/useFlipOnLaneChange.js";
 import { useInitStatus } from "../../hooks/useInitStatus.js";
 import { useInstallPrompt } from "../../hooks/useInstallPrompt.js";
 import { useLaneHysteresis } from "../../hooks/useLaneHysteresis.js";
 import type { useSessionActions } from "../../hooks/useSessionActions.js";
+import { getRememberedAgent } from "../../lib/acp/agent-memory.js";
 import { cssEscape } from "../../lib/css-escape.js";
 import { demandsAttention, type FocusIntent, type GroupRenderMode, resolveActiveCwd, resolveGroupRenderMode } from "../../lib/folder-focus.js";
 import { maybeAutoInitWorktreeOnSpawn } from "../../lib/git/auto-init-worktree.js";
@@ -58,14 +60,13 @@ import {
 } from "../../lib/session/session-lanes.js";
 import { selectedCardScrollFingerprint } from "../../lib/session/session-list-scroll.js";
 import { useCardSectionPrefs } from "../../lib/state/CardSectionsContext.js";
-import { type SessionMenuScope, SessionMenuScopeContext, type SessionMenuState, sessionScopeKey } from "../../lib/state/SessionMenuScopeContext.js";
+import { isContextMenuKey, rowMenuPoint, type SessionMenuScope, SessionMenuScopeContext, type SessionMenuState, useSessionMenuScope, useSidebarLongPress } from "../../lib/state/SessionMenuScopeContext.js";
 import { encodeFolderPath } from "../../lib/util/folder-encoding.js";
-import { truncatePathMiddle } from "../../lib/util/truncate-path.js";
+import { AgentSelect } from "../AgentSelect.js";
 import { useYoloAppBar, YoloBarLink } from "../access-grant/YoloIndicators.js";
 import { TunnelButton } from "../connectivity/TunnelButton.js";
 import { FolderActionBanner } from "../folder/FolderActionBanner.js";
 import { FolderActionsMenu, type FolderMenuItem, type FolderMenuRadioGroup } from "../folder/FolderActionsMenu.js";
-import { FolderSessionSpawnButton, FolderWorktreeSpawnButton } from "../folder/FolderSpawnButtons.js";
 import { FolderStatusCapsule, WidgetBarProbe } from "../folder/FolderStatusCapsule.js";
 import { isProjectSetupOutdated, projectSetupLabel } from "../folder/folder-menu-labels.js";
 import { SignedInUserBar } from "../identity/UserBar.js";
@@ -91,13 +92,14 @@ import { ManageWorktreesDialog } from "../worktree/ManageWorktreesDialog.js";
 import { ArchivedSessionRow } from "./ArchivedSessionRow.js";
 import { DashboardSpawnButtons } from "./DashboardSpawnButtons.js";
 import { FocusToggle } from "./FocusToggle.js";
-import { GroupByChip, groupByModeLabel } from "./GroupByChip.js";
+import { groupByModeLabel } from "./GroupByChip.js";
 import { LaneHeader, laneMeta, laneRailStyle } from "./LaneHeader.js";
 import { PlaceholderSessionCard } from "./PlaceholderSessionCard.js";
 import { branchCache, GroupGitInfo, SessionCard } from "./SessionCard.js";
 import { SortablePinnedGroup, useFolderDragHandle } from "./SortablePinnedGroup.js";
 import { SortableSessionCard } from "./SortableSessionCard.js";
 import { SpawnErrorBanner } from "./SpawnErrorBanner.js";
+import { SidebarDetailsDialog } from "./SidebarDetailsDialog.js";
 import { readSessionNavigationPreferences, writeSessionNavigationPreferences } from "./session-navigation-preferences.js";
 import "./session-navigation.css";
 
@@ -176,6 +178,10 @@ interface Props {
   onReplaceProposal?: (sessionId: string, accept: boolean, changeName: string) => void;
   onRename?: (sessionId: string, name: string) => void;
   onShutdown?: (sessionId: string) => void;
+  onStopSession?: (sessionId: string) => void;
+  onStopSessionAfterTurn?: (sessionId: string) => void;
+  onForceKillSession?: (sessionId: string) => void;
+  onSetSessionTags?: (sessionId: string, tags: string[]) => void;
   onResume?: (sessionId: string, mode: "continue" | "fork") => void;
   /**
    * Drag-to-resume entry point. Distinct from `onResume` so the WS
@@ -379,7 +385,7 @@ export function folderIsGitRepo(
   return resolveWorktreeAvailability({ cwd: group.cwd ?? "", sessions: group.sessions, folderGitMap }).available;
 }
 
-export function SessionList({ sessions, selectedId, onSelect: onSelectProp, revealRequest, onSeekToCard, contextUsageMap, openspecMap, openspecOfferInitialization, openspecEnabled, folderGitMap, openspecGroupsMap, sessionOrderMap, onReorderSessions, onSendPrompt, onOpenSpecRefresh, onAttachProposal, onDetachProposal, onReplaceProposal, onBulkArchive, onReadArtifact, onOpenDirectorySettings, onRename, onShutdown, onResume, onResumeKeepPosition, onArchiveSession, onUnarchiveSession, archivedCountMap, onSpawnSession, onRequestNewSession, connectionGeneration = 0, spawningCwds, addSpawningCwd, clearSpawningCwd, spawnResult, onSpawnResultSeen, pinnedDirectories, onPinDirectory, onOpenPinDialog, onUnpinDirectory, onReorderPinnedDirs, onReorderWorkspaces, onReorderWorkspaceFolders, onMoveFolderToWorkspace, workspaces, collapsedGroups, onSetFolderCollapsed, expandedGroups, onSetFolderExpanded, folderListMode: configuredFolderListMode, folderAttentionPeek = true, groupByPrefs, onSetFolderGroupBy, onSetLaneCollapsed, onCreateWorkspace, onRenameWorkspace, onDeleteWorkspace, onSetWorkspaceCollapsed, onAddFolderToWorkspace, onRemoveFolderFromWorkspace, onKillTerminal, onRenameTerminal, onCollapseSidebar, commandsMap, onKillProcess, onSetProcessDrawer, onRemoveTagGlobally, inflightBashMap, historyPhaseMap, onAbortTool, onOpenSpecs, onOpenArchive, onOpenBoard, onOpenResearch, headerExtra, errorSessionIds, retrySessionIds, retryAttemptMap, noticeSessionIds, spawnErrors, onDismissSpawnError, resumeErrors, onDismissResumeError, gitWorktreeEnabled: gitWorktreeEnabledProp, endedTotalsMap, pagedCount, pageReplyGen, pageExhausted, connected, onSessionsPage }: Props) {
+export function SessionList({ sessions, selectedId, onSelect: onSelectProp, revealRequest, onSeekToCard, contextUsageMap, openspecMap, openspecOfferInitialization, openspecEnabled, folderGitMap, openspecGroupsMap, sessionOrderMap, onReorderSessions, onSendPrompt, onOpenSpecRefresh, onAttachProposal, onDetachProposal, onReplaceProposal, onBulkArchive, onReadArtifact, onOpenDirectorySettings, onRename, onShutdown, onStopSession, onStopSessionAfterTurn, onForceKillSession, onSetSessionTags, onResume, onResumeKeepPosition, onArchiveSession, onUnarchiveSession, archivedCountMap, onSpawnSession, onRequestNewSession, connectionGeneration = 0, spawningCwds, addSpawningCwd, clearSpawningCwd, spawnResult, onSpawnResultSeen, pinnedDirectories, onPinDirectory, onOpenPinDialog, onUnpinDirectory, onReorderPinnedDirs, onReorderWorkspaces, onReorderWorkspaceFolders, onMoveFolderToWorkspace, workspaces, collapsedGroups, onSetFolderCollapsed, expandedGroups, onSetFolderExpanded, folderListMode: configuredFolderListMode, folderAttentionPeek = true, groupByPrefs, onSetFolderGroupBy, onSetLaneCollapsed, onCreateWorkspace, onRenameWorkspace, onDeleteWorkspace, onSetWorkspaceCollapsed, onAddFolderToWorkspace, onRemoveFolderFromWorkspace, onKillTerminal, onRenameTerminal, onCollapseSidebar, commandsMap, onKillProcess, onSetProcessDrawer, onRemoveTagGlobally, inflightBashMap, historyPhaseMap, onAbortTool, onOpenSpecs, onOpenArchive, onOpenBoard, onOpenResearch, headerExtra, errorSessionIds, retrySessionIds, retryAttemptMap, noticeSessionIds, spawnErrors, onDismissSpawnError, resumeErrors, onDismissResumeError, gitWorktreeEnabled: gitWorktreeEnabledProp, endedTotalsMap, pagedCount, pageReplyGen, pageExhausted, connected, onSessionsPage }: Props) {
   const { t } = useI18n();
   // UI preference flag, default-on. Gates folder `+Worktree` and per-change
   // `⥂2+` buttons. See change: openspec-worktree-spawn-button.
@@ -392,15 +398,8 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
   const installPrompt = useInstallPrompt();
   const [navigationPrefs, setNavigationPrefs] = useState(readSessionNavigationPreferences);
   useEffect(() => { writeSessionNavigationPreferences(navigationPrefs); }, [navigationPrefs]);
-  const compactNavigation = navigationPrefs.density === "compact";
-  const setProjectToolsOpen = useCallback((cwd: string, open: boolean) => {
-    setNavigationPrefs((prev) => ({
-      ...prev,
-      expandedProjectTools: open
-        ? prev.expandedProjectTools.includes(cwd) ? prev.expandedProjectTools : [...prev.expandedProjectTools, cwd]
-        : prev.expandedProjectTools.filter((path) => path !== cwd),
-    }));
-  }, []);
+  const [projectToolsCwd, setProjectToolsCwd] = useState<string | null>(null);
+  const acpAgents = useAcpAgents();
 
   // Scroll-to-selected-card wiring.
   // See change: auto-scroll-selected-session-card.
@@ -952,43 +951,8 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
   // records how a session menu opened (hover / click / right-click / keyboard).
   // See change: add-session-actions-flyout (D6).
   const [menuState, setMenuState] = React.useState<SessionMenuState>({ menuFor: null });
-  const folderMenuFor = menuState.menuFor;
   const setFolderMenuFor = React.useCallback((next: string | null) => setMenuState({ menuFor: next }), []);
   const menuScopeValue = React.useMemo<SessionMenuScope>(() => ({ state: menuState, setState: setMenuState }), [menuState]);
-  const menuStateRef = React.useRef(menuState);
-  menuStateRef.current = menuState;
-  // Hover intent (strip on each card's right edge). ONE document listener; refs
-  // only — see `session-hover-intent.ts`. The controller is code-split (only a
-  // fine-hover device ever loads it) and torn down on unmount.
-  React.useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const fine = window.matchMedia("(hover: hover) and (pointer: fine)");
-    if (!fine.matches) return;
-    let destroyed = false;
-    let controller: { destroy(): void } | null = null;
-    void import("./session-hover-intent.js").then(({ createHoverIntent }) => {
-      if (destroyed) return;
-      controller = createHoverIntent(document, {
-        matches: () => fine.matches,
-        suppressed: () => {
-          const st = menuStateRef.current;
-          if (st.menuFor !== null && st.source !== "hover") return true;
-          return document.querySelector("[role='dialog'][aria-modal='true']") !== null;
-        },
-        open: (id) => setMenuState({ menuFor: sessionScopeKey(id), source: "hover" }),
-        close: () => setMenuState((cur) => (cur.source === "hover" ? { menuFor: null } : cur)),
-        hoverOpenFor: () => {
-          const st = menuStateRef.current;
-          return st.source === "hover" && st.menuFor?.startsWith("session:") ? st.menuFor.slice("session:".length) : null;
-        },
-        menuEl: () => document.querySelector<HTMLElement>("[role='menu'][data-testid^='session-actions-menu-']"),
-      });
-    });
-    return () => {
-      destroyed = true;
-      controller?.destroy();
-    };
-  }, []);
   // Broken-session cleanup confirm (moved off the deleted FolderActionBar into
   // the folder actions menu). See change: add-folder-action-banner.
   const [cleanupCwd, setCleanupCwd] = React.useState<string | null>(null);
@@ -1560,45 +1524,11 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
   // Cancel any pending frame/timer on unmount.
   useEffect(() => clearPendingReveal, [clearPendingReveal]);
 
-  // ── Seek to a folder's OpenSpec section ─────────────────────────────────
-  // Remediation target of a disabled OPENSPEC subcard (BROKEN / STALE ·
-  // missing-skills — D7 routing table): guarded-expand the folder (and its
-  // workspace ancestor, which may land asynchronously via the `workspaces`
-  // echo), then scroll the folder header into view and move focus to the
-  // OpenSpec section. Opens NO dialog — the session card reports readiness;
-  // the folder card acts (Repair / Update live there).
-  // See change: add-openspec-init-affordances (task 4.5).
-  const seekToFolderOpenSpec = useCallback(
-    (cwd: string) => {
-      const wsId = folderWorkspaceMap.get(cwd);
-      if (wsId) {
-        const ws = (workspaces ?? []).find((w) => w.id === wsId);
-        if (ws?.collapsed) onSetWorkspaceCollapsed?.(wsId, false);
-      }
-      if (isGroupKeyCollapsed(cwd)) setFolderCollapsed(cwd, false);
-      // A remediation deep link must reveal the new presentation disclosure
-      // as well as the existing server-owned folder/workspace ancestors.
-      setProjectToolsOpen(cwd, true);
-
-      // The section mounts only after the (possibly async) expand commits —
-      // retry briefly instead of a single frame that races the echo.
-      let attempts = 0;
-      const tryFocus = () => {
-        attempts += 1;
-        const el = listRef.current?.querySelector(
-          `[data-folder-openspec-section="${cssEscape(cwd)}"]`,
-        ) as HTMLElement | null;
-        if (el) {
-          el.scrollIntoView({ behavior: "smooth", block: "center" });
-          el.focus({ preventScroll: true });
-          return;
-        }
-        if (attempts < 20) window.setTimeout(tryFocus, 100);
-      };
-      window.setTimeout(tryFocus, 0);
-    },
-    [folderWorkspaceMap, workspaces, onSetWorkspaceCollapsed, isGroupKeyCollapsed, setFolderCollapsed, setProjectToolsOpen],
-  );
+  const openFolderTools = useCallback((cwd: string) => {
+    const wsId = folderWorkspaceMap.get(cwd);
+    if (wsId && workspaces?.find((ws) => ws.id === wsId)?.collapsed) onSetWorkspaceCollapsed?.(wsId, false);
+    setProjectToolsCwd(cwd);
+  }, [folderWorkspaceMap, workspaces, onSetWorkspaceCollapsed]);
 
   // Settings → OpenSpec Workflow Profile is the remediation surface for
   // STALE · profile-stale (D7): the profile + Update-all controls live there.
@@ -1785,15 +1715,89 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
     };
   }
 
-  function folderMenuItems({ group, isPinned, inWorkspace, workspaceId, headerAction, initStatus }: {
+  function folderMenuItems({ group, isPinned, inWorkspace, workspaceId, headerAction, initStatus, spawn, spawnWorktree }: {
     group: DirectoryGroup;
     isPinned: boolean;
     inWorkspace: boolean;
     workspaceId?: string;
     headerAction?: React.ReactNode;
     initStatus: WorktreeInitStatus | null;
+    spawn?: () => void;
+    spawnWorktree?: () => void;
   }): FolderMenuItem[] {
     const items: FolderMenuItem[] = [];
+    const cwd = group.cwd;
+
+    if (spawn) {
+      items.push({
+        id: "new-session", group: "create", icon: mdiPlus,
+        label: t("sessionMenu.newSession", undefined, "New session"),
+        disabled: spawningCwds?.has(cwd),
+        onSelect: spawn,
+      });
+    }
+    if (spawnWorktree) {
+      items.push({
+        id: "new-worktree", group: "create", icon: mdiSourceBranchPlus,
+        label: t("worktree.newWorktree2", undefined, "New Worktree"),
+        onSelect: spawnWorktree,
+      });
+    }
+    items.push({
+      id: "folder-home", group: "open", icon: mdiFolderOpenOutline,
+      label: t("sessionList.openFolderHome", undefined, "Open folder home"),
+      onSelect: () => {
+        if (accordion) activateFolder(cwd);
+        navigate(buildFolderHomeUrl(cwd));
+      },
+    });
+    if (accordion) {
+      items.push({
+        id: "focus-folder", group: "open", icon: mdiFolderOutline,
+        label: t("sessionList.focusFolder", undefined, "Focus folder"),
+        onSelect: () => { activateFolder(cwd); if (isGroupKeyCollapsed(cwd)) setFolderCollapsed(cwd, false); },
+      });
+    }
+    if (onOpenResearch) {
+      items.push({
+        id: "research", group: "open", icon: mdiFlaskOutline,
+        label: t("sessionList.openResearch", undefined, "Open research workbench"),
+        onSelect: () => onOpenResearch(cwd),
+      });
+    }
+    const openspec = openspecMap?.get(cwd);
+    const readiness = openspec?.readiness?.state;
+    if (openspec && folderBlockVisible(cwd, "folder-openspec") && openspecEnabled !== false) {
+      const ready = readiness === "READY" || (!readiness && openspec.initialized);
+      if (ready && onOpenBoard) {
+        items.push({
+          id: "openspec-panel", group: "open", icon: mdiClipboardTextOutline,
+          label: t("openspec.openOpenspecBoard", undefined, "Open OpenSpec board"),
+          onSelect: () => onOpenBoard(cwd),
+        });
+      } else if (readiness === "ABSENT" && openspecOfferInitialization !== false) {
+        items.push({
+          id: "openspec-initialize", group: "create", icon: mdiClipboardCheckOutline,
+          label: t("sessionList.initializeOpenSpec", undefined, "Initialize OpenSpec"),
+          onSelect: () => openFolderTools(cwd),
+        });
+      } else if (readiness === "BROKEN" || readiness === "STALE" || readiness === "PENDING" || openspec.pending) {
+        items.push({
+          id: "openspec-panel", group: "open", icon: mdiClipboardTextOutline,
+          label: t("sessionList.openSpecStatus", undefined, "OpenSpec status"),
+          onSelect: () => openFolderTools(cwd),
+        });
+      }
+    }
+    const billingSessions = billingGroups.byPath.get(pathKey(cwd, billingGroups.platform)) ?? group.sessions;
+    if (billingSessions.length > 0) {
+      items.push({
+        id: "billing", group: "open", icon: mdiCurrencyCny,
+        label: t("sessionList.monthlyCost", undefined, "Monthly cost"),
+        value: <FolderBillingCost sessions={billingSessions} />,
+        onSelect: () => navigate("/settings/billing"),
+      });
+    }
 
     if (headerAction) {
       items.push({
@@ -1812,6 +1816,13 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
         label: t("sessionList.removeFromWorkspace", undefined, "Remove from workspace"),
         icon: mdiClose,
         onSelect: () => onRemoveFolderFromWorkspace(workspaceId, group.cwd),
+      });
+    }
+    if (isPinned && !inWorkspace && onUnpinDirectory) {
+      items.push({
+        id: "remove-folder", group: "directory", icon: mdiClose,
+        label: t("sessionList.removeFolder", undefined, "Remove folder"),
+        onSelect: () => onUnpinDirectory(cwd),
       });
     }
     if (!inWorkspace && (isPinned || onPinDirectory)) {
@@ -1881,6 +1892,11 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
       icon: mdiCog,
       onSelect: () => onOpenDirectorySettings?.(group.cwd),
     });
+    items.push({
+      id: "project-tools", group: "directory", icon: mdiPuzzleOutline,
+      label: t("sessionList.projectTools", undefined, "Project tools"),
+      onSelect: () => openFolderTools(cwd),
+    });
     // Permanent Project setup item: the banner carries urgency, the menu carries
     // availability. Tally `n/N` from the checklist (5 artifacts); `● update`
     // badge when the payload reports template drift. Absent checklist (fail-open)
@@ -1932,10 +1948,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
     // sites and the row's init-status re-probe gate (`FolderInitScope`).
     // See change: fix-project-setup-completion-state.
     const isProjectRoot = isPinned || inWorkspace || group.sessions.some((s) => s.isGitRepo === true) || !!folderGitMap?.get(group.cwd);
-    const displayPath = truncatePathMiddle(group.cwd, 45);
-    const lastSlash = displayPath.lastIndexOf('/');
-    const parentPath = lastSlash >= 0 ? displayPath.slice(0, lastSlash + 1) : '';
-    const lastSegment = lastSlash >= 0 ? displayPath.slice(lastSlash + 1) : displayPath;
+    const lastSegment = group.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? group.cwd;
     // Accordion render mode (folder-focus): full / collapsed / compact*.
     // Classic mode never enters this path, so its DOM stays unchanged.
     const filterActive = workspaceFilter.length > 0 || sessionSearch.length > 0 || anyTagFilterActive;
@@ -1959,24 +1972,11 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
       : null;
     const isCompact = accordionMode === "compactAttention" || accordionMode === "compactEmpty";
     const isCollapsed = accordion ? accordionMode !== "full" : isFolderCollapsed(group.cwd);
-    // Root (non-workspace) folders get a subtle accent-tinted surface so their
-    // boundary stays legible across themes, incl. low-contrast/warm ones where
-    // --bg-primary blends into the page (change: folder-card-enclosure, C).
-    const folderTint = !inWorkspace
-      ? {
-          background: "color-mix(in srgb, var(--accent-blue) 2%, var(--bg-primary))",
-          borderColor: "var(--border-subtle)",
-          borderLeftWidth: "2px",
-          borderLeftColor: "color-mix(in srgb, var(--accent-blue) 45%, var(--border-subtle))",
-        }
-      : undefined;
     const endedTotal = endedTotalsMap?.get(group.cwd) ?? 0;
     const heldEnded = heldEndedByCwd.get(group.cwd) ?? 0;
     const isStub = group.sessions.length === 0 && endedTotal > 0;
-    // session-list-group-by: effective mode, header chip, and the lanes this
-    // folder renders (null ⇒ plain list, identical DOM to `none`).
+    // Null lanes render the normal session list.
     const groupMode = groupByMode(group.cwd);
-    const groupModeInherited = !groupByPrefs || explicitGroupBy(group.cwd, groupByPrefs, collapsePlatform) === undefined;
     const groupLanes = !isCollapsed && !isStub ? lanesForGroup(group) : null;
     // One card renderer shared by the plain list and the lanes.
     // `hold` = status-lane hysteresis hold (session-list-group-by).
@@ -1999,7 +1999,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
             openspecPending={openspecMap?.get(session.cwd)?.pending}
             openspecHasDir={openspecMap?.get(session.cwd)?.hasOpenspecDir}
             openspecReadiness={openspecMap?.get(session.cwd)?.readiness}
-            onSeekToFolderOpenSpec={seekToFolderOpenSpec}
+            onSeekToFolderOpenSpec={openFolderTools}
             onOpenOpenSpecSettings={openOpenSpecSettings}
             openspecGroups={openspecGroupsMap?.get(session.cwd)?.groups}
             openspecAssignments={openspecGroupsMap?.get(session.cwd)?.assignments}
@@ -2011,6 +2011,11 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
             onBulkArchive={onBulkArchive ? () => onBulkArchive(session.cwd) : undefined}
             onRename={onRename ? (name) => onRename(session.id, name) : undefined}
             onShutdown={onShutdown}
+            onStop={onStopSession ? () => onStopSession(session.id) : undefined}
+            onStopAfterTurn={onStopSessionAfterTurn ? () => onStopSessionAfterTurn(session.id) : undefined}
+            onForceKill={onForceKillSession ? () => onForceKillSession(session.id) : undefined}
+            onSetTags={onSetSessionTags && !session.originDeviceId ? (tags) => onSetSessionTags(session.id, tags) : undefined}
+            allTags={allTags}
             onResume={onResume ? (mode) => onResume(session.id, mode) : undefined}
             // A sibling inherits the source session's agent (ACP agent id, or pi) with no picker.
             // See change: add-acp-session-driver (D16).
@@ -2062,7 +2067,6 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
           )}
         </SortableSessionCard>
     );
-    const projectToolsOpen = navigationPrefs.expandedProjectTools.includes(group.cwd);
     const showFolderGit = folderBlockVisible(group.cwd, "folder-git");
     const showFolderBanner = folderBlockVisible(group.cwd, "folder-banner");
     const showFolderOpenspec = folderBlockVisible(group.cwd, "folder-openspec");
@@ -2070,352 +2074,115 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
     const showFolderEnded = folderBlockVisible(group.cwd, "folder-ended");
     const pillVisible = (pluginId: string) =>
       isPluginSectionVisible(cardSectionPrefs, cardSectionFolderKey(group.cwd), "pill", pluginId);
-    const groupByChip = (
-      <GroupByChip
-        cwd={group.cwd}
-        mode={groupMode}
-        inherited={groupModeInherited}
-        onActivate={() => setFolderMenuFor(`folder:${group.cwd}`)}
-      />
-    );
+    const openspec = openspecMap?.get(group.cwd);
+    const requestNewSession = onRequestNewSession ?? onSpawnSession;
+    const spawn = showFolderCreate && requestNewSession ? () => {
+      if (isCollapsed) setFolderCollapsed(group.cwd, false);
+      const agent = getRememberedAgent(group.cwd, acpAgents);
+      if (agent) void requestNewSession(group.cwd, undefined, { agent });
+      else void requestNewSession(group.cwd);
+    } : undefined;
+    const spawnWorktree = showFolderCreate && onSpawnSession &&
+      resolveWorktreeAvailability({ cwd: group.cwd, sessions: group.sessions, folderGitMap, gitWorktreeEnabled }).available
+      ? () => {
+          if (isCollapsed) setFolderCollapsed(group.cwd, false);
+          setWorktreeDialogCwd(group.cwd);
+        }
+      : undefined;
+    const runningCount = isCollapsed ? group.sessions.filter((session) =>
+      session.status !== "ended" && (session.status === "streaming" || session.currentTool || session.resuming || retrySessionIds?.has(session.id)),
+    ).length : 0;
+
+    function toggleFolder() {
+      if (!accordion) {
+        setFolderCollapsed(group.cwd, !isGroupKeyCollapsed(group.cwd));
+      } else if (activeGroupKey === groupKey) {
+        setFolderCollapsed(group.cwd, accordionMode === "full");
+      } else {
+        onSetFolderExpanded?.(groupKey, !pinnedOpen);
+      }
+    }
 
     return (
-      <div key={group.cwd} className="session-nav-folder space-y-1" data-density={navigationPrefs.density}>
-        <div className="session-nav-folder-frame relative">
-        <div
-          // NO `overflow-hidden`: the folder actions menu is an absolutely
-          // positioned popover inside this card and would be clipped to the
-          // card bounds. Nothing inside needs clipping (the tab nub is a
-          // sibling, not a child).
-          className={`session-nav-folder-header relative bg-[var(--bg-primary)] border border-[var(--border-subtle)] p-1.5 ${isCollapsed ? "rounded-[14px] shadow-[inset_0_1px_0_var(--elevation-rim),0_2px_4px_var(--shadow-card)]" : "pb-0 rounded-t-[14px] border-b-0 shadow-[inset_0_1px_0_var(--elevation-rim)]"}`}
-          style={compactNavigation ? undefined : folderTint}
-        >
-        <div className="relative z-[1]">
-        <div className="flex gap-1.5 px-1 py-1 min-h-[44px] md:min-h-0 rounded">
-          {/* Left gutter — chevron at top, drag-handle column extending below */}
-          <FolderDragGutter
-            isCollapsed={isCollapsed}
-            onToggle={() => {
-              if (!accordion) return setFolderCollapsed(group.cwd, !isGroupKeyCollapsed(group.cwd));
-              // Accordion: the chevron collapses/expands the FOCUSED folder and
-              // pins/unpins an unfocused one. Never changes the focused folder.
-              if (activeGroupKey === groupKey) setFolderCollapsed(group.cwd, accordionMode === "full");
-              else onSetFolderExpanded?.(pathKey(group.cwd, collapsePlatform), !pinnedOpen);
-            }}
-          />
-          <div className="flex-1 min-w-0">
-          {/* One shared init-status probe per row feeds BOTH the tier-0 banner
-              (below the git row) and the folder actions menu's Project setup
-              tally. A component owner keeps the hook out of this map callback.
-              See change: add-folder-action-banner. */}
-          <FolderInitScope cwd={group.cwd} sessions={group.sessions} isProjectRoot={isProjectRoot}>{({ status: initStatus, refetch: refetchInit }) => (<>
-          {/* Whole header row is clickable to open the directory home page —
-              same affordance as clicking a session card selects its session.
-              Collapse/expand lives solely on the chevron in the drag gutter
-              (folder-toggle-btn). The redundant mdiOpenInNew icon is DELETED —
-              the row is the only open affordance and the leaf name underlines
-              on hover to say so. Child buttons/pills stopPropagation so they
-              don't trigger navigation.
-              See change: directory-card-clickable-select, add-folder-actions-menu (D3). */}
-          <div
-            className="group flex items-center gap-1.5 cursor-pointer"
-            onClick={() => {
-              if (accordion) activateFolder(group.cwd);
-              navigate(buildFolderHomeUrl(group.cwd));
-            }}
-            title={t("sessionList.openFolderHome", undefined, "Open folder home")}
-            data-testid={`folder-home-row-${group.cwd}`}
-          >
-            {/* Name region absorbs ALL horizontal squeeze (`min-w-0`) so the
-                action cluster below never wraps. Truncation priority: the
-                parent path may collapse entirely, the leaf folder name keeps a
-                legible 6ch floor — the name is the payload, the path is only
-                context. See change: redesign-folder-workspace-add-flow.
-
-                It also carries the KEYBOARD route to the directory home. The
-                row's `onClick` serves pointers, but a bare `div` is not
-                focusable — and deleting `folder-open-home` removed the only
-                focusable open control, so keyboard users would otherwise have
-                lost the gesture entirely. Semantics live here rather than on
-                the row because the row also contains the menu trigger, and
-                nesting a button inside a `role="link"` is invalid.
-                See change: add-folder-actions-menu (D3). */}
-            <span
-              role="link"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key !== "Enter") return;
-                e.preventDefault();
-                e.stopPropagation();
-                if (accordion) activateFolder(group.cwd);
-                navigate(buildFolderHomeUrl(group.cwd));
-              }}
-              className="focus-ring rounded text-xs font-medium text-[var(--text-secondary)] min-w-0 overflow-hidden flex items-center gap-1"
-              data-testid={`folder-header-name-${group.cwd}`}
-              title={group.cwd}
-            >
-              <Icon path={isCollapsed ? mdiFolder : mdiFolderOpen} size={0.5} className="shrink-0" />
-              <span
-                className="session-nav-folder-parent truncate flex-[0_1_0] min-w-0"
-                data-testid={`folder-header-parent-${group.cwd}`}
-              >
-                {parentPath}
-              </span>
-              <span
-                className="session-nav-folder-name font-semibold text-[13.5px] text-[var(--text-primary)] truncate flex-[1_1_auto] min-w-0 group-hover:underline"
-                data-testid={`folder-header-leaf-${group.cwd}`}
-              >
-                {lastSegment}
-              </span>
-            </span>
-            {/* Pinned state is an INERT indicator, not a control — the pin/unpin
-                action lives in the folder actions menu. It sits in the name
-                region, not the cluster, so the cluster stays exactly one
-                control. See change: add-folder-actions-menu (3.12). */}
-            {isPinned && (
-              <span
-                aria-hidden="true"
-                data-testid={`folder-pinned-indicator-${group.cwd}`}
-                className="shrink-0 text-[var(--text-tertiary)] opacity-60"
-              >
-                <Icon path={mdiPin} size={0.5} />
-              </span>
-            )}
-            {/* The folder's ONE liveness surface: severity-ordered segment
-                counts, unconditional on collapse state. Replaces the raw (N)
-                count, the needs-you pill and the collapsed-only status rollup.
-                Activation routes through the EXISTING reveal machinery
-                (`onSeekToCard` -> `revealRequest`), which already owns guarded
-                ancestor expand, layout-settled detection, the give-up backstop
-                and the hidden/filtered degrade notices — a bespoke
-                expand-then-rAF would no-op against a body that has not mounted.
-                See change: unify-folder-status-capsule. */}
-            <FolderStatusCapsule
-              cwd={group.cwd}
-              sessions={group.sessions}
-              errorSessionIds={errorSessionIds}
-              retrySessionIds={retrySessionIds}
-              noticeSessionIds={noticeSessionIds}
-              onActivate={(sessionId) => {
-                if (!sessionId) return;
-                if (onSeekToCard) {
-                  onSeekToCard(sessionId);
-                  return;
-                }
-                // No reveal wiring (standalone render): fall back to the
-                // add-only expand + select the pill used.
-                if (isCollapsed) setFolderCollapsed(group.cwd, false);
-                onSelect(sessionId);
-              }}
-            />
-            {/* Trailing action cluster — `flex-none` + `whitespace-nowrap` pins
-                it to the top-right at any sidebar width; it never wraps to a
-                second row and never leaves the card. It now holds EXACTLY ONE
-                control: the folder actions menu trigger. Urgency sort, pin,
-                add-to-workspace, remove-from-workspace and Directory Settings
-                are its items. See change: add-folder-actions-menu. */}
-            <span
-              className="ml-auto flex items-center gap-0.5 flex-none whitespace-nowrap"
-              data-testid={`folder-header-cluster-${group.cwd}`}
-            >
-              {!isStub && showFolderCreate && resolveWorktreeAvailability({ cwd: group.cwd, sessions: group.sessions, folderGitMap, gitWorktreeEnabled }).available && !!onSpawnSession && (
-                <FolderWorktreeSpawnButton
-                  onSpawnWorktree={() => {
-                    if (isCollapsed) setFolderCollapsed(group.cwd, false);
-                    setWorktreeDialogCwd(group.cwd);
-                  }}
-                />
-              )}
-              <FolderActionsMenu
+      <div key={group.cwd} className="session-nav-folder">
+        <FolderInitScope cwd={group.cwd} sessions={group.sessions} isProjectRoot={isProjectRoot}>
+          {({ status: initStatus, refetch: refetchInit }) => (
+            <>
+              <FolderNavRow
                 cwd={group.cwd}
-                open={folderMenuFor === `folder:${group.cwd}`}
-                onOpenChange={(next) => setFolderMenuFor(next ? `folder:${group.cwd}` : null)}
-                items={folderMenuItems({ group, isPinned, inWorkspace, workspaceId, headerAction, initStatus })}
+                name={lastSegment}
+                collapsed={isCollapsed}
+                runningCount={runningCount}
+                onToggle={toggleFolder}
+                onSpawn={spawn}
+                spawning={spawningCwds?.has(group.cwd)}
                 radioGroup={groupByRadioGroup(group)}
+                items={folderMenuItems({ group, isPinned, inWorkspace, workspaceId, headerAction, initStatus, spawn, spawnWorktree })}
               />
-              {!isStub && showFolderCreate && (
-                <FolderSessionSpawnButton
-                  spawningDisabled={spawningCwds?.has(group.cwd)}
-                  cwd={group.cwd}
-                  onSpawnSession={(agent) => {
-                    if (isCollapsed) setFolderCollapsed(group.cwd, false);
-                    const requestNewSession = onRequestNewSession ?? onSpawnSession;
-                    if (agent) void requestNewSession?.(group.cwd, undefined, { agent });
-                    else void requestNewSession?.(group.cwd);
-                  }}
-                />
-              )}
-            </span>
-          </div>
-          {/* Collapsed density (variant B): when collapsed, the heavy slots
-              (git · action bar · plugin sections · OpenSpec proposal state ·
-              spawn buttons) are hidden — the header keeps only name + status.
-              The Group-by chip stays visible on its own secondary row so a
-              collapsed folder still says how it opens (session-list-group-by).
-              A STUB group never renders them at all (D9).
-              See change: condense-collapsed-folder-header,
-              fix-connect-snapshot-frame-loss. */}
-          {(isCollapsed || isStub) && groupMode !== "none" && (
-            <div className="mt-0.5 flex min-w-0 items-center" data-testid={`folder-group-by-row-${group.cwd}`}>
-              {groupByChip}
-            </div>
-          )}
-          {/* Accordion compact folders keep the safety cue: the condensed header
-              hides the banner block, but a folder that cannot proceed still
-              surfaces the compact warning chip. See change:
-              add-focus-mode-and-card-block-toggles (Safety cues survive). */}
-          {isCompact && !isStub && (
-            <FolderActionBanner
-              cwd={group.cwd}
-              status={initStatus}
-              isProjectRoot={isProjectRoot}
-              onInitializeProject={onSpawnSession ? (c) => onSpawnSession(c, undefined, { initialPrompt: PROJECT_INIT_PROMPT }) : undefined}
-              onStatusChange={refetchInit}
-              compact
-            />
-          )}
-          {!isCollapsed && !isStub && (<>
-          {/* Git info + folder actions share ONE compact row (variant B):
-              branch/commit left, Initialize + settings gear right-grouped.
-              Terminals + Editor buttons removed — that pane is reachable from
-              the Directory home page and ChatView.
-              `flex-wrap` + `justify-between`: the small idle Initialize button
-              sits inline right of the git info, but a wide init state (the
-              running / failed `WorktreeInitChip`, min-w ~240px) wraps to its own
-              line instead of overflowing and overlapping the git row.
-              See change: compact-folder-header-actions. */}
-          {/* Git row — tier 2, FACTS ONLY (branch/dirty). Its former call-to-
-              action controls moved to the tier-0 banner below and the folder
-              actions menu. See change: add-folder-action-banner. */}
-          {/* Secondary row: git facts left, Group-by chip right — never on the
-              name row, where it truncated the folder name (mockup F1).
-              See change: session-list-group-by. */}
-          <div className="session-nav-folder-subbar">
-            <span
-              className="session-nav-folder-billing shrink-0 whitespace-nowrap font-mono tabular-nums text-[var(--text-secondary)]"
-              data-testid={`folder-billing-${group.cwd}`}
-              title={t("billing.loadedSessionSubtotal", undefined, "Loaded sessions this month")}
-            >
-              {t("sessionList.monthShort", undefined, "Month")} <FolderBillingCost sessions={billingGroups.byPath.get(pathKey(group.cwd, billingGroups.platform)) ?? group.sessions} />
-            </span>
-            {showFolderGit && (
-              <div className="min-w-0 flex-1 truncate opacity-80">
-                <GroupGitInfo
-                  sessions={group.sessions}
-                  cwd={group.cwd}
-                  folderBranch={folderGitMap?.has(group.cwd) ? folderGitMap.get(group.cwd) : undefined}
-                  onBranchClick={() => setBranchDialogCwd(group.cwd)}
-                />
-              </div>
-            )}
-            {groupByChip}
-            <button
-              type="button"
-              onClick={() => setProjectToolsOpen(group.cwd, !projectToolsOpen)}
-              aria-expanded={projectToolsOpen}
-              aria-controls={`project-tools-${encodeFolderPath(group.cwd)}`}
-              aria-label={t("sessionList.projectTools", undefined, "Project tools")}
-              title={t("sessionList.projectTools", undefined, "Project tools")}
-              data-testid={`folder-project-tools-toggle-${group.cwd}`}
-              className="session-nav-disclosure !w-auto !min-h-0 !px-1.5 !py-0.5 text-[11px] shrink-0 whitespace-nowrap ml-auto focus-ring"
-            >
-              <Icon path={projectToolsOpen ? mdiChevronDown : mdiChevronRight} size={0.48} />
-              <Icon path={mdiPuzzleOutline} size={0.48} />
-              <span>{t("sessionList.toolsShort", undefined, "Tools")}</span>
-            </button>
-          </div>
-          {/* Tier-0 call-to-action banner — renders only when the folder cannot
-              proceed (setup / init needed / re-trust / running / failure). */}
-          <FolderActionBanner
-            cwd={group.cwd}
-            status={initStatus}
-            // Project-root gate for the "not a pi project" banner: pinned,
-            // workspace-added, or POSITIVE git-root evidence. `folderIsGitRepo`
-            // is optimistic (unknown → true), so it is NOT sufficient on its
-            // own — an unpinned dir with an unknown git probe must not reach
-            // tier 0. See change: add-folder-action-banner (D-D2).
-            isProjectRoot={isProjectRoot}
-            onInitializeProject={onSpawnSession ? (c) => onSpawnSession(c, undefined, { initialPrompt: PROJECT_INIT_PROMPT }) : undefined}
-            onStatusChange={refetchInit}
-            compact={compactNavigation || !showFolderBanner}
-          />
-          <div className="session-nav-project-tools">
-          {/* Keep plugin claims mounted when folded: their subscriptions,
-              dialogs, refresh runners and local drafts remain authoritative. */}
-          <div
-            id={`project-tools-${encodeFolderPath(group.cwd)}`}
-            hidden={!projectToolsOpen}
-            data-testid={`folder-project-tools-${group.cwd}`}
-            className="session-nav-project-tools-body"
-          >
-          <div className="grid grid-cols-1 gap-x-2 gap-y-3 mt-3 empty:hidden">
-            <SidebarFolderSectionSlot folder={{ cwd: group.cwd }} isPluginVisible={pillVisible} />
-            {onOpenResearch && <SlotPill glyph={mdiFlaskOutline} accent="indigo" label="res-workflow" preserveLabelCase
-              activateTestId={`folder-res-workflow-${group.cwd}`} onActivate={() => onOpenResearch(group.cwd)}>
-              <span className="truncate text-xs font-semibold">{i18nT("research.sharedWorkbench", undefined, "Shared workbench")}</span>
-            </SlotPill>}
-            {/* Readiness-gated (inside the section): READY pill, PENDING
-                spinner, ABSENT offer (+dismiss), BROKEN/STALE recovery pill;
-                nothing for GLOBAL_OFF / OPTED_OUT / legacy not-initialized.
-                Rendered whenever the server has broadcast data for the cwd —
-                including pinned directories with no sessions.
-                See change: add-openspec-init-affordances. */}
-            {showFolderOpenspec && openspecMap?.get(group.cwd) && (
-              <FolderOpenSpecSection
-                data={openspecMap.get(group.cwd)!}
-                cwd={group.cwd}
-                onOpenBoard={onOpenBoard}
-                offerInitialization={openspecOfferInitialization}
-                onToast={(message, variant) =>
-                  showToast(message, variant === "error" ? "error" : "info")
-                }
-              />
-            )}
-          </div>
-          </div>
-          </div>
-          </>)}
-          </>)}{/* end FolderInitScope render-prop */}
-          </FolderInitScope>
-          </div>{/* end content column */}
-        </div>
-        </div>{/* end content layer (relative z-1) */}
-        </div>{/* end bordered info card */}
-        {/* Folder body — encloses the Create tray + sessions + ended row so the
-            card reads as a folder holding its contents. Shares the header's
-            --bg-primary surface with one continuous border (header is border-b-0
-            when expanded); no seam shading — the CREATE separator alone marks
-            the header/body junction. See change: folder-card-enclosure. */}
-        {/* Accordion compact body (folder-focus): an unfocused, unpinned folder shows
-            only its attention-demanding session cards, or one subdued
-            `N sessions — click to view` row. See change: add-focus-mode-and-card-block-toggles. */}
-        {isCompact && !isStub && (() => {
-          if (accordionMode === "compactAttention") {
-            const attention = sortSessionsByOrder(accordionSessions.filter(demandsAttention), sessionOrderMap?.get(group.cwd));
-            return (
-              <div
-                className="relative space-y-1 pt-1 pb-1 pl-[18px] before:content-[''] before:absolute before:left-[7px] before:top-0.5 before:bottom-1 before:w-0.5 before:rounded-full before:bg-[var(--rail-directory)]"
-                data-testid={`folder-compact-body-${group.cwd}`}
+              <SidebarDetailsDialog
+                open={projectToolsCwd === group.cwd}
+                onClose={() => setProjectToolsCwd(null)}
+                title={t("sessionList.projectTools", undefined, "Project tools")}
+                testId={`folder-project-tools-${group.cwd}`}
               >
-                <SortableContext items={attention.map((x) => x.id)} strategy={verticalListSortingStrategy}>
-                  {attention.map((x) => (
-                    <React.Fragment key={`c-${x.id}`}>{renderCard(x)}</React.Fragment>
-                  ))}
-                </SortableContext>
-              </div>
-            );
-          }
-          const n = accordionSessions.length;
-          if (n === 0) return null;
+                <div className="space-y-3">
+                  {showFolderCreate && acpAgents.length > 0 && <AgentSelect cwd={group.cwd} testId={`folder-agent-${group.cwd}`} />}
+                  {showFolderGit && (
+                    <GroupGitInfo
+                      sessions={group.sessions}
+                      cwd={group.cwd}
+                      folderBranch={folderGitMap?.has(group.cwd) ? folderGitMap.get(group.cwd) : undefined}
+                      onBranchClick={() => setBranchDialogCwd(group.cwd)}
+                    />
+                  )}
+                  <FolderStatusCapsule
+                    cwd={group.cwd}
+                    sessions={group.sessions}
+                    errorSessionIds={errorSessionIds}
+                    retrySessionIds={retrySessionIds}
+                    noticeSessionIds={noticeSessionIds}
+                    onActivate={(id) => {
+                      setProjectToolsCwd(null);
+                      if (onSeekToCard) onSeekToCard(id);
+                      else {
+                        if (isCollapsed) setFolderCollapsed(group.cwd, false);
+                        onSelect(id);
+                      }
+                    }}
+                  />
+                  {!isStub && (
+                    <FolderActionBanner
+                      cwd={group.cwd}
+                      status={initStatus}
+                      isProjectRoot={isProjectRoot}
+                      onInitializeProject={onSpawnSession ? (c) => onSpawnSession(c, undefined, { initialPrompt: PROJECT_INIT_PROMPT }) : undefined}
+                      onStatusChange={refetchInit}
+                      compact={!showFolderBanner}
+                    />
+                  )}
+                  <SidebarFolderSectionSlot folder={{ cwd: group.cwd }} isPluginVisible={pillVisible} />
+                  {showFolderOpenspec && openspec && (
+                    <FolderOpenSpecSection
+                      data={openspec}
+                      cwd={group.cwd}
+                      onOpenBoard={onOpenBoard ? (cwd) => { setProjectToolsCwd(null); onOpenBoard(cwd); } : undefined}
+                      offerInitialization={openspecOfferInitialization}
+                      onToast={(message, variant) => showToast(message, variant === "error" ? "error" : "info")}
+                    />
+                  )}
+                </div>
+              </SidebarDetailsDialog>
+            </>
+          )}
+        </FolderInitScope>
+        {isCompact && accordionMode === "compactAttention" && !isStub && (() => {
+          const attention = sortSessionsByOrder(accordionSessions.filter(demandsAttention), sessionOrderMap?.get(group.cwd));
           return (
-            <button
-              type="button"
-              onClick={() => activateFolder(group.cwd)}
-              className="focus-ring w-full text-left text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] px-3 py-1 select-none"
-              data-testid={`folder-compact-row-${group.cwd}`}
-            >
-              {t("sessionList.compactCount", { count: n }, `${n} sessions — click to view`)}
-            </button>
+            <div className="session-nav-folder-body" data-testid={`folder-compact-body-${group.cwd}`}>
+              <SortableContext items={attention.map((x) => x.id)} strategy={verticalListSortingStrategy}>
+                {attention.map((x) => renderCard(x))}
+              </SortableContext>
+            </div>
           );
         })()}
         {/* Stub group body (D9): ended expander only — no Create tray, no
@@ -2425,8 +2192,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
             See change: fix-connect-snapshot-frame-loss. */}
         {!isCollapsed && isStub && showFolderEnded && (
           <div
-            className="relative bg-[var(--bg-primary)] border border-[var(--border-subtle)] border-t-0 rounded-b-[14px] px-1.5 pb-1.5 shadow-[0_2px_4px_var(--shadow-card)]"
-            style={folderTint}
+            className="session-nav-folder-body"
             data-testid={`folder-stub-body-${group.cwd}`}
           >
             <EndedExpanderRow
@@ -2442,25 +2208,9 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
         )}
         {!isCollapsed && !isStub && (
         <div
-          className="session-nav-folder-body relative bg-[var(--bg-primary)] border border-[var(--border-subtle)] border-t-0 rounded-b-[14px] px-1.5 pb-1.5 shadow-[0_2px_4px_var(--shadow-card)]"
-          style={compactNavigation ? undefined : folderTint}
+          className={groupLanes ? "session-nav-folder-lanes" : "session-nav-folder-body"}
           data-testid={`folder-body-${group.cwd}`}
         >
-        {/* Session + terminal cards */}
-        <div className="group-collapse expanded">
-        {/* Directory rail: ONE 2px gray vertical line standing for the folder
-            that owns these sessions. Each card draws a 9px tick into it (see
-            SessionCard `before:`), and the 18px left inset is the band the
-            card's hover drag bead parks in. Replaces the per-card status
-            gutter. See change: session-card-directory-rail. */}
-        {/* With lanes (session-list-group-by) the folder-wide rail yields to
-            per-lane rail segments; the container drops its inset so each lane
-            glyph can sit ON its segment at x≈8px (ui-plan §3). */}
-        <div className={groupLanes
-          ? "relative space-y-0.5 pt-0.5"
-          : compactNavigation
-            ? "relative space-y-0.5 pt-0.5 pl-3"
-            : "relative space-y-1 pt-1 pl-[18px] before:content-[''] before:absolute before:left-[7px] before:top-0.5 before:bottom-3.5 before:w-0.5 before:rounded-full before:bg-[var(--rail-directory)]"}>
           {/* Spawn error banner — see change: spawn-failure-diagnostics */}
           {spawnErrors?.get(group.cwd) && (
             <SpawnErrorBanner
@@ -2535,12 +2285,25 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
                 </div>
               );
             }
-            // Lanes (session-list-group-by): one SortableContext per lane so
-            // dnd-kit never visually shifts a card across lanes mid-drag
-            // (design D4); ended bucket stays a plain list below all lanes.
+            const expanded = endedExpanded.has(group.cwd);
+            const endedCount = endedTotal || endedSessions.length;
+            const endedRows = showEnded ? endedSessions.map((session) => renderCard(session)) : null;
+            const endedContent = showFolderEnded && endedCount > 0 && !sessionSearch && !anyTagFilterActive ? (
+              <EndedExpanderRow
+                cwd={group.cwd}
+                labelCount={endedCount}
+                heldEnded={heldEnded}
+                expanded={expanded}
+                exhausted={pageExhausted?.has(group.cwd) ?? false}
+                onToggle={toggleEndedExpanded}
+                onRequestPage={requestEndedPage}
+              >
+                {endedRows}
+              </EndedExpanderRow>
+            ) : endedRows;
+
+            // Each status/location lane keeps its own sortable context.
             if (groupLanes) {
-              const showTopHideEnded =
-                showEnded && endedExpanded.has(group.cwd) && workspaceFilter.length === 0;
               return (
                 <>
                   {groupLanes.map(({ laneId, sessions: laneSessions }) => {
@@ -2581,7 +2344,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
                         ) : (
                           <div
                             id={controlsId}
-                            className={`relative space-y-1 pt-0.5 pb-1 pl-[18px] before:content-[''] before:absolute before:left-[7px] before:top-0.5 before:bottom-3.5 before:w-0.5 before:rounded-full before:bg-[var(--lane-rail)] ${deny ? "rounded-[10px] outline-dashed outline-1 outline-offset-2 outline-[var(--status-error)] cursor-not-allowed" : ""}`}
+                            className={`session-nav-folder-body relative ${deny ? "rounded-[10px] outline-dashed outline-1 outline-offset-2 outline-[var(--status-error)] cursor-not-allowed" : ""}`}
                             style={laneRailStyle(laneId)}
                             data-testid={`lane-cards-${laneKey}`}
                             data-drop-deny={deny || undefined}
@@ -2598,110 +2361,25 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
                       </section>
                     );
                   })}
-                  {showEnded && (
-                    <div
-                      className={`relative space-y-1 pt-1 pl-[18px] before:content-[''] before:absolute before:left-[7px] before:top-0.5 before:bottom-3.5 before:w-0.5 before:rounded-full before:bg-[var(--rail-directory)]`}
-                      data-testid={`lane-ended-${group.cwd}`}
-                    >
-                      <SortableContext items={endedSessions.map((x) => x.id)} strategy={verticalListSortingStrategy}>
-                        {showTopHideEnded && (
-                          <button
-                            onClick={(e) => { e.stopPropagation(); toggleEndedExpanded(group.cwd); }}
-                            className="w-full text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] py-1 px-2 select-none flex items-center justify-center gap-1 border-t border-[var(--border-subtle)]"
-                            data-testid={`folder-ended-toggle-top-${group.cwd}`}
-                            aria-label={t("sessionList.hideEndedCount", { count: endedSessions.length }, `Hide ${endedSessions.length} ended sessions`)}
-                          >
-                            <Icon path={mdiChevronDown} size={0.4} />
-                            <span>{t("sessionList.hideEnded", undefined, "Hide ended")}</span>
-                          </button>
-                        )}
-                        {endedSessions.map((x) => (
-                          <React.Fragment key={`e-${x.id}`}>{renderCard(x)}</React.Fragment>
-                        ))}
+                  {endedContent && (
+                    <div className="session-nav-folder-body" data-testid={`lane-ended-${group.cwd}`}>
+                      <SortableContext items={endedSessions.map((session) => session.id)} strategy={verticalListSortingStrategy}>
+                        {endedContent}
                       </SortableContext>
                     </div>
                   )}
                 </>
               );
             }
-            const sessionIds = visibleSessions.map((s) => s.id);
-            const sessionMap = new Map(visibleSessions.map((s) => [s.id, s]));
-            // `visibleSessions` is already in final render order — each tier
-            // ordered by the stored flat order (status-partition), active
-            // tier then ended tier. No further flat re-application (which
-            // would re-interleave active and ended).
-            // See change: simplify-session-card-ordering.
-            const allIds = sessionIds;
-            // Index of the first ended card in the rendered order — used
-            // to inject a top "Hide ended" button when ended sessions are
-            // currently expanded. Only meaningful in the non-flat layout
-            // where active and ended are separated; in flat-merge mode
-            // (search across pinned, mixed-status), no inline button.
-            const firstEndedIdx = !flatMergeMode && showEnded
-              ? allIds.findIndex((id) => sessionMap.get(id)?.status === "ended")
-              : -1;
-            // The top "Hide ended" button should appear:
-            //   - only when ended sessions are expanded
-            //   - only when the user manually expanded (not auto-expanded
-            //     by a search query — in that mode the user expects
-            //     results to stay visible until query is cleared)
-            //   - only when at least one ended session exists in render
-            const showInlineHideEnded =
-              firstEndedIdx >= 0 &&
-              endedExpanded.has(group.cwd) &&
-              sessionSearch.length === 0 &&
-              workspaceFilter.length === 0 &&
-              !anyTagFilterActive;
             return (
-              <SortableContext items={allIds} strategy={verticalListSortingStrategy}>
-                {allIds.map((id, idx) => {
-                  const session = sessionMap.get(id);
-                  if (!session) return null;
-                  const renderTopHideEnded = showInlineHideEnded && idx === firstEndedIdx;
-                  return (
-                    <React.Fragment key={`f-${id}`}>
-                      {renderTopHideEnded && (
-                        <button
-                          onClick={(e) => { e.stopPropagation(); toggleEndedExpanded(group.cwd); }}
-                          className="w-full text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] py-1 px-2 select-none flex items-center justify-center gap-1 border-t border-[var(--border-subtle)]"
-                          data-testid={`folder-ended-toggle-top-${group.cwd}`}
-                          aria-label={t("sessionList.hideEndedCount", { count: endedSessions.length }, `Hide ${endedSessions.length} ended sessions`)}
-                        >
-                          <Icon path={mdiChevronDown} size={0.4} />
-                          <span>{t("sessionList.hideEnded", undefined, "Hide ended")}</span>
-                        </button>
-                      )}
-                    {renderCard(session)}
-                    </React.Fragment>
-                  );
-                })}
+              <SortableContext items={visibleSessions.map((session) => session.id)} strategy={verticalListSortingStrategy}>
+                {flatMergeMode ? visibleSessions.map((session) => renderCard(session)) : (
+                  <>
+                    {activeSessions.map((session) => renderCard(session))}
+                    {endedContent}
+                  </>
+                )}
               </SortableContext>
-            );
-          })()}
-          {/* Minimal `Show N ended` expand row at the bottom of the folder.
-              Hidden when there are no ended sessions, when the user has
-              already expanded them, or when a search query is active
-              (search auto-expands ended). Click toggles. */}
-          {(() => {
-            let matched = sessionSearch.length > 0
-              ? filterByQuery(group.sessions, sessionSearch)
-              : group.sessions;
-            if (anyTagFilterActive) matched = matched.filter(passesTagAxes);
-            const endedCount = matched.filter((s) => s.status === "ended").length;
-            if (!showFolderEnded) return null;
-            if (endedCount === 0 && endedTotal <= 0) return null;
-            if (sessionSearch.length > 0 || anyTagFilterActive) return null; // auto-expanded
-            const expanded = endedExpanded.has(group.cwd);
-            return (
-              <EndedExpanderRow
-                cwd={group.cwd}
-                labelCount={endedTotal > 0 ? endedTotal : endedCount}
-                heldEnded={heldEnded}
-                expanded={expanded}
-                exhausted={pageExhausted?.has(group.cwd) ?? false}
-                onToggle={toggleEndedExpanded}
-                onRequestPage={requestEndedPage}
-              />
             );
           })()}
           {/* Include-archive search matches (archive-sessions-lazy-load):
@@ -2720,6 +2398,8 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
                   <ArchivedSessionRow
                     key={`am-${item.id}`}
                     item={item}
+                    sidebar
+                    selected={selectedId === item.id}
                     connectionGeneration={connectionGeneration}
                     onJoined={updateArchivedMembership}
                     onRestore={(id) => {
@@ -2751,13 +2431,13 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
             const moreCount = Math.min(ARCHIVE_PAGE_SIZE, remaining);
             const showMore = remaining > 0 && (page.nextCursor !== undefined || shown === 0);
             return (
-              <div className="border-t border-dashed border-[var(--border-subtle)] mt-1">
+              <div className="min-w-0">
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
                     toggleArchiveExpanded(group.cwd);
                   }}
-                  className="w-full text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] py-1 px-2 select-none flex items-center gap-1 text-left"
+                  className="session-nav-fold focus-ring"
                   data-testid={`folder-archive-toggle-${group.cwd}`}
                   aria-expanded={expanded}
                 >
@@ -2795,6 +2475,8 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
                       <ArchivedSessionRow
                         key={item.id}
                         item={item}
+                        sidebar
+                        selected={selectedId === item.id}
                         connectionGeneration={connectionGeneration}
                         onJoined={updateArchivedMembership}
                         onRestore={(id) => {
@@ -2821,10 +2503,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
             );
           })()}
         </div>
-        </div>
-        </div>
         )}
-        </div>{/* end folder-tab nub wrapper */}
       </div>
     );
   }
@@ -2835,7 +2514,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
       <div className="border-b border-[var(--border-primary)]">
         <div
           {...yoloAppBar}
-          className={`relative flex items-center justify-between px-3 py-1.5 ${yoloAppBar.className ?? ""}`}
+          className={`relative flex items-center justify-between px-3 py-1 ${yoloAppBar.className ?? ""}`}
           data-testid="header-app-bar"
         >
           {/* Focus-revealed link to Access while YOLO is live; out of flow. See change: fix-yolo-indicator-overflow. */}
@@ -2863,22 +2542,6 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
           {/* Attention stays visible even when the utility controls are folded. */}
           <QuestionStack sessions={sessions} onOpenSession={openQuestionSession} />
         </div>
-        <div className="session-nav-density-row px-3 pb-2">
-          <span className="text-xs font-medium text-[var(--text-secondary)]">{t("common.sessions", undefined, "Sessions")}</span>
-          <div className="session-nav-density" role="group" aria-label={t("sessionList.navigationDensity", undefined, "Session list density")}>
-            {(["compact", "comfortable"] as const).map((density) => (
-              <button
-                key={density}
-                type="button"
-                aria-pressed={navigationPrefs.density === density}
-                onClick={() => setNavigationPrefs((prev) => ({ ...prev, density }))}
-                className="focus-ring"
-              >
-                {density === "compact" ? t("sessionList.compactDensity", undefined, "Compact") : t("sessionList.comfortableDensity", undefined, "Comfortable")}
-              </button>
-            ))}
-          </div>
-        </div>
         <div className="session-nav-filters px-3 pb-1.5" data-testid="header-filter-bar">
           <input
             type="search"
@@ -2899,6 +2562,14 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
             aria-label={t("sessionList.searchSessions", undefined, "Search sessions across folders")}
           />
         </div>
+        {onOpenPinDialog && (
+          <div className="px-3 pb-1.5">
+            <DashboardSpawnButtons
+              onAddFolder={onOpenPinDialog}
+              onNewWorkspace={onCreateWorkspace ? () => setNewWsOpen({ pendingFolder: null }) : undefined}
+            />
+          </div>
+        )}
         {/* Master tag-area collapse. ONE header folds BOTH the user-tag group
             and the read-only phase group (default collapsed, persisted). The
             collapsed header signals `N tags · M phases` plus, when a filter is
@@ -3021,22 +2692,7 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
         // body would resolve against stale rects.
         // See change: drag-folders-across-workspaces.
         <DndContext sensors={sensors} collisionDetection={compatibleClosestCenter} measuring={{ droppable: { strategy: MeasuringStrategy.Always } }} onDragStart={handleDragStart} onDragOver={handleDragOver} onDragEnd={handleDragEnd} onDragCancel={handleDragCancel}>
-        {/* pr-4 (16px) clears the selected card's outside-only glow halo
-            (`.card-glow-mask-outer`, 14px past the edge), which the
-            overflow-y-auto scroller would otherwise clip on the right.
-            See change: fix-selected-card-light-wash. */}
-        <ul className="session-nav-groups flex flex-col gap-2 p-2 pr-4 min-w-0 w-full">
-          {/* Elevated dashboard-scope add buttons: rendered as the FIRST list
-              item, above workspace tiers and pinned folder groups.
-              See change: elevate-dashboard-add-buttons. */}
-          {onOpenPinDialog && (
-            <li>
-              <DashboardSpawnButtons
-                onAddFolder={() => onOpenPinDialog?.()}
-                onNewWorkspace={onCreateWorkspace ? () => setNewWsOpen({ pendingFolder: null }) : undefined}
-              />
-            </li>
-          )}
+        <ul className="session-nav-groups flex flex-col gap-1 p-2 min-w-0 w-full">
           {/* Workspace tier (folder-workspaces): rendered ABOVE the top-level
               area when at least one workspace exists. */}
           {workspaceTiers && (
@@ -3252,6 +2908,10 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
       <Toast messages={messages} onDismiss={dismissToast} />
 
       </div>
+      <p className="session-nav-context-hint">
+        <span className="session-nav-context-mouse">{t("sessionList.contextMenuHint", undefined, "Right-click a folder or session for all actions")}</span>
+        <span className="session-nav-context-touch">{t("sessionList.contextMenuTouchHint", undefined, "Touch and hold a folder or session for all actions")}</span>
+      </p>
       <Suspense
         fallback={
           <div
@@ -3277,6 +2937,22 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
           <span>{t("sessionList.interfaceAndConnection", undefined, "Interface & connection tools")}</span>
         </button>
         <div id="session-navigation-utilities" hidden={!navigationPrefs.utilitiesOpen}>
+        <div className="session-nav-density-row pt-2">
+          <span className="text-xs font-medium text-[var(--text-secondary)]">{t("common.sessions", undefined, "Sessions")}</span>
+          <div className="session-nav-density" role="group" aria-label={t("sessionList.navigationDensity", undefined, "Session list density")}>
+            {(["compact", "comfortable"] as const).map((density) => (
+              <button
+                key={density}
+                type="button"
+                aria-pressed={navigationPrefs.density === density}
+                onClick={() => setNavigationPrefs((prev) => ({ ...prev, density }))}
+                className="focus-ring"
+              >
+                {density === "compact" ? t("sessionList.compactDensity", undefined, "Compact") : t("sessionList.comfortableDensity", undefined, "Comfortable")}
+              </button>
+            ))}
+          </div>
+        </div>
           <div className="flex flex-wrap items-center gap-3 pt-2">
             <ThemePicker />
             <ThemeToggle />
@@ -3305,15 +2981,6 @@ export function SessionList({ sessions, selectedId, onSelect: onSelectProp, reve
   );
 }
 
-/**
- * Folder header left gutter — chevron at top, drag-handle column extending
- * the full height of the header content. Both the chevron AND the column
- * below it are drag handles: pointerdown bubbles to this div's dnd-kit
- * listeners, and the PointerSensor's 5px activation distance means a plain
- * click still toggles collapse while a drag (>5px) reorders — so collapsed
- * folders stay reorderable via their always-visible chevron. Mirrors the
- * SessionCard gutter pattern.
- */
 /**
  * Per-row owner of the shared `GET /init-status` probe. A component (not a call
  * inside `renderGroup`'s `.map`) so the hook obeys the rules of hooks, exposing
@@ -3353,6 +3020,7 @@ function EndedExpanderRow({
   exhausted,
   onToggle,
   onRequestPage,
+  children,
 }: {
   cwd: string;
   /** Count shown in the label: the group's full ended count (endedTotals),
@@ -3365,27 +3033,27 @@ function EndedExpanderRow({
   exhausted: boolean;
   onToggle: (cwd: string) => void;
   onRequestPage: (cwd: string) => void;
+  children?: React.ReactNode;
 }) {
   const { t } = useI18n();
   const showMore = expanded && labelCount > heldEnded && !exhausted;
   return (
-    <div className="pb-0.5">
+    <div>
       <button
         onClick={(e) => {
           e.stopPropagation();
           onToggle(cwd);
           if (!expanded) onRequestPage(cwd);
         }}
-        className="w-full text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] py-1 pl-5 pr-2 select-none flex items-center justify-start gap-1"
+        className="session-nav-fold focus-ring"
         data-testid={`folder-ended-toggle-${cwd}`}
+        aria-expanded={expanded}
         aria-label={expanded ? t("sessionList.hideEndedCount", { count: labelCount }, `Hide ${labelCount} ended sessions`) : t("sessionList.showEndedCount", { count: labelCount }, `Show ${labelCount} ended sessions`)}
       >
-        {/* Bottom toggle: arrow points UP when expanded (collapse-up
-            direction — matches where the click takes the eye) and RIGHT when
-            collapsed (consistent with sidebar folder chevrons). */}
-        <Icon path={expanded ? mdiChevronUp : mdiChevronRight} size={0.4} />
-        <span>{expanded ? t("sessionList.hideEnded", undefined, "Hide ended") : t("sessionList.showEnded", { count: labelCount }, `${labelCount} ended`)}</span>
+        <Icon path={expanded ? mdiChevronDown : mdiChevronRight} size={0.4} />
+        <span>{t("sessionList.showEnded", { count: labelCount }, `${labelCount} ended`)}</span>
       </button>
+      {children}
       {showMore && (
         <button
           onClick={(e) => {
@@ -3403,31 +3071,100 @@ function EndedExpanderRow({
   );
 }
 
-function FolderDragGutter({
-  isCollapsed,
-  onToggle,
-}: {
-  isCollapsed: boolean;
+function FolderNavRow({ cwd, name, collapsed, runningCount, onToggle, onSpawn, spawning, items, radioGroup }: {
+  cwd: string;
+  name: string;
+  collapsed: boolean;
+  runningCount: number;
   onToggle: () => void;
+  onSpawn?: () => void;
+  spawning?: boolean;
+  items: FolderMenuItem[];
+  radioGroup?: FolderMenuRadioGroup;
 }) {
+  const toggleRef = useRef<HTMLButtonElement>(null);
   const dragHandleProps = useFolderDragHandle();
+  const { state, setState } = useSessionMenuScope();
+  const menuFor = `folder:${cwd}`;
+  const open = state.menuFor === menuFor;
+  const openAt = (point: { x: number; y: number }) => {
+    setState({ menuFor, source: "contextmenu", opener: toggleRef.current, point });
+  };
+  const longPress = useSidebarLongPress(openAt);
+  const closeMenu = useCallback(() => setState({ menuFor: null }), [setState]);
+  const runningLabel = i18nT("sessionList.runningCount", { count: runningCount }, "{count} running sessions");
   return (
-    <div
-      {...(dragHandleProps ?? {})}
-      className={`flex flex-col items-center flex-shrink-0 w-3 pt-0.5 text-[var(--text-tertiary)] ${dragHandleProps ? "cursor-grab active:cursor-grabbing" : ""}`}
-      data-testid={dragHandleProps ? "drag-handle-pinned" : undefined}
-      title={dragHandleProps ? "Drag to reorder folder" : undefined}
-    >
-      <button
-        onClick={(e) => { e.stopPropagation(); onToggle(); }}
-        className="inline-flex items-center justify-center cursor-grab active:cursor-grabbing hover:text-[var(--text-secondary)]"
-        title={isCollapsed ? "Expand folder" : "Collapse folder"}
-        data-testid="folder-toggle-btn"
+    <>
+      <div
+        className="session-nav-folder-row"
+        data-testid={`folder-home-row-${cwd}`}
+        onClick={(event) => { if (event.target === event.currentTarget) onToggle(); }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openAt({ x: event.clientX, y: event.clientY });
+        }}
+        onKeyDown={(event) => {
+          if (!isContextMenuKey(event) || !toggleRef.current) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setState({ menuFor, source: "keyboard", opener: event.target as HTMLElement, point: rowMenuPoint(toggleRef.current) });
+        }}
       >
-        <Icon path={isCollapsed ? mdiChevronRight : mdiChevronDown} size={0.6} />
-      </button>
-      {/* Remainder of the column is the drag area (no children needed). */}
-      <span className="flex-1" />
-    </div>
+        <button
+          ref={toggleRef}
+          {...longPress}
+          type="button"
+          className="session-nav-folder-toggle focus-ring"
+          title={cwd}
+          aria-expanded={!collapsed}
+          aria-keyshortcuts="Shift+F10"
+          onClick={onToggle}
+          data-testid="folder-toggle-btn"
+        >
+          <span
+            {...dragHandleProps}
+            role={undefined}
+            aria-hidden="true"
+            tabIndex={undefined}
+            data-testid={dragHandleProps ? "drag-handle-pinned" : undefined}
+            data-sidebar-drag-handle={dragHandleProps ? "" : undefined}
+            className={dragHandleProps ? "cursor-grab active:cursor-grabbing" : undefined}
+          >
+            <Icon path={collapsed ? mdiChevronRight : mdiChevronDown} size={0.57} />
+          </span>
+          <Icon path={collapsed ? mdiFolderOutline : mdiFolderOpenOutline} size={0.58} aria-hidden="true" />
+          <span className="session-nav-folder-name" data-testid={`folder-header-leaf-${cwd}`} title={cwd}>{name}</span>
+          {runningCount > 0 && (
+            <span className="session-nav-folder-running" data-testid="folder-active-count" aria-label={runningLabel} title={runningLabel}>
+              {runningCount}
+            </span>
+          )}
+        </button>
+        {onSpawn && (
+          <button
+            type="button"
+            className="session-nav-folder-add focus-ring"
+            onClick={onSpawn}
+            disabled={spawning}
+            aria-label={i18nT("sessionMenu.newSession", undefined, "New session")}
+            title={i18nT("sessionMenu.newSession", undefined, "New session")}
+            data-testid="folder-spawn-session-btn"
+          >
+            <Icon path={mdiPlus} size={0.56} />
+          </button>
+        )}
+      </div>
+      <FolderActionsMenu
+        cwd={cwd}
+        anchorRef={toggleRef}
+        open={open}
+        point={open ? state.point : undefined}
+        opener={open ? state.opener : undefined}
+        onOpenChange={closeMenu}
+        items={items}
+        radioGroup={radioGroup}
+      />
+    </>
   );
 }

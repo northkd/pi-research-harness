@@ -1180,14 +1180,38 @@ describe("CommandInput v2 — footer hint line + footprint (T1/T5)", () => {
     expect(container.querySelector('[data-testid="composer-footer"]')).not.toBeNull();
   });
 
-  it("shows a context-left indicator only when context data is client-side", () => {
-    const withData = renderInput({ draft: "x", onDraftChange: vi.fn(), contextUsage: { tokens: 20000, contextWindow: 100000 } });
-    const el = withData.container.querySelector('[data-testid="composer-context-left"]');
-    expect(el).not.toBeNull();
-    expect(el!.textContent).toContain("80%");
+  it("shows context usage in the toolbar while the empty composer is unfocused", () => {
+    const withData = renderInput({ contextUsage: { tokens: 20000, contextWindow: 100000 } });
+    const ring = withData.getByRole("button", { name: "上下文窗口占用 20%" });
+    expect(withData.getByTestId("composer-settings-row").contains(ring)).toBe(true);
+    expect(withData.queryByTestId("composer-footer")).toBeNull();
+    fireEvent.focus(withData.textarea);
+    expect(withData.queryByTestId("composer-context-left")).toBeNull();
     cleanup();
-    const noData = renderInput({ draft: "x", onDraftChange: vi.fn() });
-    expect(noData.container.querySelector('[data-testid="composer-context-left"]')).toBeNull();
+    expect(renderInput().queryByRole("button", { name: /上下文窗口占用/ })).toBeNull();
+  });
+
+  it("passes the latest cache read and compact action to the context popover", () => {
+    const onCompact = vi.fn();
+    const view = renderInput({ contextUsage: { tokens: 282086, contextWindow: 500000 }, contextCacheRead: 250000, onCompact });
+    fireEvent.click(view.getByRole("button", { name: "上下文窗口占用 56%" }));
+    expect(view.getByRole("dialog").textContent).toContain("250,000");
+    fireEvent.click(view.getByRole("button", { name: "压缩 /compact" }));
+    expect(onCompact).toHaveBeenCalledOnce();
+    expect(view.onSend).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { disabled: true },
+    { sessionStatus: "streaming" as const },
+    { sessionStatus: "ended" as const },
+    { retrying: true },
+    { pendingPrompt: "sending" as const },
+  ])("keeps context visible and suppresses compact while unavailable %j", props => {
+    const view = renderInput({ contextUsage: { tokens: 20000, contextWindow: 100000 }, onCompact: vi.fn(), ...props });
+    fireEvent.click(view.getByRole("button", { name: "上下文窗口占用 20%" }));
+    expect(view.getByRole("dialog")).toBeTruthy();
+    expect(view.queryByRole("button", { name: "压缩 /compact" })).toBeNull();
   });
 });
 

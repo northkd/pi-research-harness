@@ -59,6 +59,10 @@ import {
   mdiSourceFork,
   mdiSourceMerge,
   mdiSourcePull,
+  mdiStopCircleOutline,
+  mdiTagOutline,
+  mdiTextBoxOutline,
+  mdiTimerOutline,
   mdiTune,
 } from "@mdi/js";
 import { deriveStepperState, type SegmentId, type SegmentState } from "../../components/openspec/OpenSpecStepper.js";
@@ -134,6 +138,11 @@ export interface SessionMenuActions {
   rename?: () => void;
   archiveSession?: () => void;
   exit?: () => void;
+  stop?: () => void;
+  stopAfterTurn?: () => void;
+  forceKill?: () => void;
+  tags?: () => void;
+  details?: () => void;
   openDialog: (kind: SessionDialogKind) => void;
   /** Send `/skill:<skill> <attachedProposal>` to the session. */
   sendSkill: (skill: string) => void;
@@ -528,6 +537,9 @@ function buildSession(session: DashboardSession, ctx: SessionMenuCtx, isEnded: b
   if (ctx.canRename && actions.rename) {
     items.push({ id: "rename", label: tr("sessionMenu.rename", "Rename…"), icon: mdiPencilOutline, onSelect: actions.rename });
   }
+  if (actions.tags) {
+    items.push({ id: "tags", label: tr("sessionMenu.editTags", "Edit tags"), icon: mdiTagOutline, onSelect: actions.tags });
+  }
   if (ctx.canArchive && actions.archiveSession) {
     items.push({ id: "archive-session", label: tr("session.archiveSession", "Archive session"), icon: mdiArchiveOutline, onSelect: actions.archiveSession });
   }
@@ -541,6 +553,19 @@ function buildSession(session: DashboardSession, ctx: SessionMenuCtx, isEnded: b
       disabled: session.closing === true,
       reason: session.closing ? tr("session.closing", "Closing…") : undefined,
     });
+  }
+  if (!isEnded && !session.closing) {
+    if (ctx.working || session.currentTool) {
+      if (actions.stop) {
+        items.push({ id: "stop", label: tr("common.stop", "Stop"), icon: mdiStopCircleOutline, tone: "caution", onSelect: actions.stop });
+      }
+      if (actions.stopAfterTurn) {
+        items.push({ id: "stop-after-turn", label: tr("command.stopAfterTurn", "Stop after turn"), icon: mdiTimerOutline, onSelect: actions.stopAfterTurn });
+      }
+    }
+    if (actions.forceKill) {
+      items.push({ id: "force-kill", label: tr("common.forceStopShort", "Force stop"), icon: mdiCloseCircleOutline, tone: "danger", onSelect: actions.forceKill });
+    }
   }
   return items;
 }
@@ -572,6 +597,9 @@ export function deriveSessionMenu(session: DashboardSession, ctx: SessionMenuCtx
     { id: "card-sections", label: tr("sessionMenu.cardSections", "Card sections…"), icon: mdiCardsOutline, onSelect: actions.openCardSections },
     { id: "card-defaults", label: tr("sessionMenu.cardDefaults", "Card section defaults…"), icon: mdiTune, onSelect: actions.openCardDefaults },
   ];
+  if (actions.details) {
+    viewItems.unshift({ id: "details", label: tr("sessionList.sessionDetails", "Details"), icon: mdiTextBoxOutline, onSelect: actions.details });
+  }
   const groups: SessionMenuGroup[] = [
     { id: "next", title: tr("sessionMenu.groupNext", "Next"), items: next ? [next] : [] },
     { id: "session", title: tr("sessionMenu.groupSession", "Session"), items: buildSession(session, ctx, isEnded) },

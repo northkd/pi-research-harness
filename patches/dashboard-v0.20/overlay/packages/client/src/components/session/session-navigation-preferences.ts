@@ -4,22 +4,18 @@ export type SessionNavigationDensity = "compact" | "comfortable";
 export interface SessionNavigationPreferences {
   density: SessionNavigationDensity;
   utilitiesOpen: boolean;
-  expandedProjectTools: string[];
 }
 
 const STORAGE_KEY = "pi-dashboard-session-navigation";
 
 export function readSessionNavigationPreferences(): SessionNavigationPreferences {
-  const defaults: SessionNavigationPreferences = { density: "compact", utilitiesOpen: false, expandedProjectTools: [] };
+  const defaults: SessionNavigationPreferences = { density: "compact", utilitiesOpen: false };
   try {
     const value = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
     if (!value || typeof value !== "object") return defaults;
     return {
       density: value.density === "comfortable" ? "comfortable" : "compact",
       utilitiesOpen: value.utilitiesOpen === true,
-      expandedProjectTools: Array.isArray(value.expandedProjectTools)
-        ? value.expandedProjectTools.filter((cwd: unknown): cwd is string => typeof cwd === "string")
-        : [],
     };
   } catch {
     return defaults;

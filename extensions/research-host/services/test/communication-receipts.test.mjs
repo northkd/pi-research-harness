@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createResearchReceiptHandler, isResearchDispatchReceiptId } from '../research-dispatch-receipts.mjs';
-import { createResearchReceiptHandler as createDashboardReceiptHandler } from '../../../../patches/dashboard-v0.20/overlay/packages/extension/src/research-dispatch-receipts.mjs';
+import { createResearchReceiptHandler as createDashboardReceiptHandler } from '../../../dashboard/packages/extension/src/research-dispatch-receipts.mjs';
 
 for (const [host, createHandler] of [['research', createResearchReceiptHandler], ['dashboard', createDashboardReceiptHandler]]) {
   test(`${host} bridge acknowledges a reopened assignment after acceptance and deduplicates retries`, async () => {

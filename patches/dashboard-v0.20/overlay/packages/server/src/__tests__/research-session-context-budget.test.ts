@@ -16,14 +16,20 @@ it('the actual token-bound prompt registry admits maximum task briefs without em
     summary: '完整的前置任务结果'.repeat(400),
     evidence: Array.from({ length: 16 }, (_, item) => `evidence/${item}/` + '证'.repeat(900)),
   })) };
-  const prompt = buildResearchSessionInitialPrompt(row, context);
+  const workflow = {
+    entries: [{ title: 'Verified workflow finding', summary: '结论'.repeat(900) }],
+    peers: Array.from({ length: 30 }, (_, i) => ({ planId: 'dispatch-team', taskId: `peer-${i}`, sessionId: null, state: 'queued', role: 'research-critic' })),
+  };
+  const prompt = buildResearchSessionInitialPrompt(row, context, workflow);
   expect(PENDING_INITIAL_PROMPT_MAX_BYTES).toBe(16 * 1024);
   expect(Buffer.byteLength(prompt)).toBeLessThan(PENDING_INITIAL_PROMPT_MAX_BYTES);
   expect(prompt).not.toContain('完整的前置任务结果');
   expect(prompt).not.toContain('evidence/0/');
   expect(prompt).toContain('dependency-10');
   expect(prompt).toContain('READ-ONLY assignment');
-  for (const text of ['peers roster', 'same dispatchId', 'in_progress', 'queued peer', 'Ended peers', 'peerSettled']) expect(prompt).toContain(text);
+  for (const text of ['crossPlanPeers', 'queued peer', 'all-peers', 'Verified workflow finding', 'dispatch-team:peer-0']) expect(prompt).toContain(text);
+  const digest = prompt.slice(prompt.indexOf('Workflow context.'), prompt.indexOf('\nOwn subsequent decomposition'));
+  expect(digest.length).toBeLessThanOrEqual(1200);
   expect(registry.enqueue(row.workflowCwd, prompt + JSON.stringify(context), 'oversized-legacy-body')).toBe(false);
   expect(registry.enqueue(row.workflowCwd, prompt, row.spawnToken)).toBe(true);
   expect(registry.consume(row.workflowCwd, row.spawnToken)).toBe(prompt);

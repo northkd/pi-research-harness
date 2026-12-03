@@ -70,20 +70,29 @@ function renderList(prefs: CardSectionPrefs, selectedId?: string) {
 }
 
 const has = (id: string) => screen.queryByTestId(id) !== null;
+function openTools() {
+  fireEvent.contextMenu(screen.getByTestId(`folder-home-row-${CWD}`));
+  fireEvent.click(screen.getByTestId("folder-menu-item-project-tools"));
+  return within(screen.getByRole("dialog"));
+}
 
-describe("directory card blocks (#E17)", () => {
-  it("renders every block with no prefs", () => {
+describe("folder row and project tools visibility", () => {
+  it("keeps the slot pills in project tools and shows the spawn and ended controls", () => {
     renderList({});
-    expect(has("pill-automation-x")).toBe(true);
-    expect(has("pill-goal-x")).toBe(true);
+    expect(has("pill-automation-x")).toBe(false);
+    expect(has("pill-goal-x")).toBe(false);
     expect(has("folder-spawn-session-btn")).toBe(true);
     expect(has(`folder-ended-toggle-${CWD}`)).toBe(true);
+    const tools = openTools();
+    expect(tools.getByTestId("pill-automation-x")).toBeTruthy();
+    expect(tools.getByTestId("pill-goal-x")).toBeTruthy();
   });
 
   it("pill-automation off hides only that pill", () => {
     renderList({ global: { "pill-automation": false } });
-    expect(has("pill-automation-x")).toBe(false);
-    expect(has("pill-goal-x")).toBe(true);
+    const tools = openTools();
+    expect(tools.queryByTestId("pill-automation-x")).toBeNull();
+    expect(tools.getByTestId("pill-goal-x")).toBeTruthy();
   });
 
   it("folder-create off removes compact + spawn button and leaves no dividers in folder body", () => {
@@ -102,28 +111,31 @@ describe("directory card blocks (#E17)", () => {
   });
 
   it("folder-openspec off hides the OpenSpec pill but not the slot pills", () => {
-    const withBlock = renderList({});
-    const before = withBlock.container.innerHTML.length;
+    renderList({});
+    expect(openTools().getByTestId("folder-openspec-section")).toBeTruthy();
     cleanup();
-    const without = renderList({ global: { "folder-openspec": false } });
-    expect(without.container.innerHTML.length).toBeLessThan(before);
-    expect(has("pill-automation-x")).toBe(true);
+    renderList({ global: { "folder-openspec": false } });
+    const tools = openTools();
+    expect(tools.queryByTestId("folder-openspec-section")).toBeNull();
+    expect(tools.getByTestId("pill-automation-x")).toBeTruthy();
   });
 
-  it("all blocks off → header + cards only, no empty grid (empty:hidden)", () => {
+  it("all blocks off leaves the folder and session rows", () => {
     const prefs: CardSectionPrefs = {
       global: {
         "folder-git": false, "folder-banner": false, "folder-openspec": false,
         "folder-create": false, "folder-ended": false, "pill-automation": false, "pill-goal": false,
       },
     };
-    const { container } = renderList(prefs);
+    renderList(prefs);
     expect(has("folder-spawn-session-btn")).toBe(false);
     expect(has("pill-automation-x")).toBe(false);
     expect(has(`folder-ended-toggle-${CWD}`)).toBe(false);
-    const grid = container.querySelector(".grid.empty\\:hidden");
-    expect(grid === null || grid.childElementCount === 0).toBe(true);
     expect(has(`folder-body-${CWD}`)).toBe(true);
+    const tools = openTools();
+    expect(tools.queryByTestId("pill-automation-x")).toBeNull();
+    expect(tools.queryByTestId("pill-goal-x")).toBeNull();
+    expect(tools.queryByTestId("folder-openspec-section")).toBeNull();
   });
 });
 
@@ -163,11 +175,13 @@ describe("Focus mode overlay on the directory card (spec focus-mode)", () => {
     expect(has("pill-goal-x")).toBe(false);
     expect(has(`folder-ended-toggle-${CWD}`)).toBe(false);
     expect(has(`folder-body-${CWD}`)).toBe(true);
+    expect(openTools().queryByTestId("pill-automation-x")).toBeNull();
     cleanup();
     renderList({ ...stored, focus: { enabled: false } });
     expect(has("folder-spawn-session-btn")).toBe(true);
-    expect(has("pill-goal-x")).toBe(true);
-    expect(has("pill-automation-x")).toBe(true);
+    const tools = openTools();
+    expect(tools.getByTestId("pill-goal-x")).toBeTruthy();
+    expect(tools.getByTestId("pill-automation-x")).toBeTruthy();
     expect(stored).toEqual({ global: { "pill-goal": true }, folders: { [CWD]: { "folder-create": true } } });
   });
 

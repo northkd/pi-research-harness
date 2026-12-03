@@ -8,6 +8,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { getActiveRouterDecision, getRouterSessionState } from './dispatch-router-state.mjs';
 
 // Load the release policy once so prompt turns share its exact priority chains.
 const MODEL_POLICY = JSON.parse(readFileSync(new URL('../model-policy.json', import.meta.url), 'utf8'));
@@ -182,18 +183,68 @@ export function mergeDelegationRestrictions(previous, text, { allowResume = true
   );
 }
 
+const TARGET_EXPORT = /^(?:(?:do not|don't|must not|never)\s+(?:export|share|upload|send|forward)\s+(?:this\b|that\b|the temporary\b|OBJECT\b)|(?:不要|不得|禁止|不允许|不能|不可|别)\s*(?:导出|外发|外传|上传|发送|共享)\s*(?:这|那|临时|OBJECT\b))/i;
+
+export function detectRouterRuleRestrictions(rawText) {
+  const clauses = instructionClauses(rawText).flatMap(clause => clause.split(
+    /\s+(?:and|but)\s+(?=do not|don't|must not|never|no\b)|(?:并且|而且|同时|也|且)\s*(?=不要|不得|禁止|不允许|不能|不可|别)/i,
+  ));
+  const sessionText = clauses.filter(clause => !TARGET_EXPORT.test(clause));
+  const targetOnly = sessionText.length !== clauses.length;
+  const text = targetOnly ? sessionText.join('\n') : rawText;
+  const current = detectDelegationRestrictions(rawText);
+  if (targetOnly) current.exportLimited = detectDelegationRestrictions(text).exportLimited;
+  const sessionWide = current.noDelegate || current.readOnly || current.exportLimited;
+  return {
+    noDelegate: current.noDelegate,
+    readOnly: current.readOnly,
+    exportLimited: current.exportLimited || (targetOnly && !sessionWide),
+    scope: sessionWide ? 'session_wide' : targetOnly ? 'target_only' : 'none',
+    resume: detectDelegationResume(text, current),
+  };
+}
+
+function mergeClassifiedRestrictions(previous, current, allowResume) {
+  const prior = normalizeRestrictions(previous);
+  const wide = current.scope === 'session_wide';
+  const resume = allowResume ? current.resume : undefined;
+  return restrictionState(
+    (wide && current.noDelegate === true) || (prior.noDelegate && resume?.delegation !== true),
+    (wide && current.readOnly === true) || (prior.readOnly && resume?.readOnly !== true),
+    (wide && current.exportLimited === true) || (prior.exportLimited && resume?.export !== true),
+  );
+}
+
+export function mergeRouterRestrictions(previous, routerDecision, rawText, { allowResume = true } = {}) {
+  if (!routerDecision?.restrictions) return mergeDelegationRestrictions(previous, rawText, { allowResume });
+  const current = routerDecision.providerChannel === 'fallback-rule'
+    ? detectRouterRuleRestrictions(rawText)
+    : routerDecision.restrictions;
+  return mergeClassifiedRestrictions(previous, current, allowResume);
+}
+
 /** Startup/sendUserMessage prompts can tighten, never impersonate a human permission update. */
-export function mergeDelegationEventRestrictions(previous, event, input = false) {
+export function mergeDelegationEventRestrictions(previous, event, input = false, ctx) {
   if (!input && event?.messageType === 'custom') return normalizeRestrictions(previous);
   const text = input ? event?.text : event?.prompt;
   if (typeof text !== 'string') return normalizeRestrictions(previous);
+  const router = getRouterSessionState(ctx?.sessionManager?.getSessionId?.());
+  if (input && router?.pendingInput?.text === text && router.pendingInput.source === event.source) {
+    // The start hook will resolve this idle input before tools run.
+    return normalizeRestrictions(previous);
+  }
+  if (!input && router?.turn?.decision) {
+    return mergeRouterRestrictions(previous, router.turn.decision, text, { allowResume: router.turn.allowResume === true });
+  }
   // This exact generated envelope may arrive through the ordinary RPC input path.
   // Recognizing it can only withhold a permission relaxation, never remove a limit.
   const startup = text.startsWith('You are a research collaborator in a fresh Pi session joined to the confirmed research workbench.');
-  return mergeDelegationRestrictions(previous, text, {
-    // RPC identifies a transport, not a human; absent separate proof it only tightens.
-    allowResume: input && !startup && event?.source === 'interactive',
-  });
+  // Only interactive input can relax a restriction.
+  const allowResume = input && !startup && event?.source === 'interactive';
+  if (router && input && event.streamingBehavior && !startup) {
+    return mergeClassifiedRestrictions(previous, detectRouterRuleRestrictions(text), allowResume);
+  }
+  return mergeDelegationRestrictions(previous, text, { allowResume });
 }
 
 /** Explicit opt-outs disable advice; child status alone is not an opt-out. */
@@ -249,7 +300,7 @@ function routingGuidance(caps) {
  * Build compact, schema-accurate guidance for the active delegation tools.
  * Subagent guidance is never restricted or gated behind read-count thresholds.
  */
-export function buildDelegationGuidance({ selectedTools, restrictions, env } = {}) {
+export function buildDelegationGuidance({ selectedTools, restrictions, env, routerDecision } = {}) {
   const restriction = normalizeRestrictions(restrictions);
   const rawCaps = detectDelegationTools(selectedTools);
   if (!rawCaps.known) return '';
@@ -291,24 +342,40 @@ export function buildDelegationGuidance({ selectedTools, restrictions, env } = {
   if (caps.tintinWorkflow) {
     lines.push('  SubagentWorkflow({ scriptPath: "<existing-workflow>.js", args: { target: "<path>" } })');
   }
+  const planning = routerDecision?.requirePlanGate === false
+    ? 'For the current direct task, start work once verified status shows zero declared tasks.'
+    : 'Managed collaborators must declare a plan or an indivisible-task reason before bulk work.';
   lines.push(
     'Guidelines:',
     ...(caps.selectedTools.includes('subagent') ? ['- For pi-subagents, put `agent`, `task` and `model` at the top level and other controls under `options`; do not use the old `subagent(agentName, prompt)` form. Check the actual agent/workflow list before naming one.'] : []),
     '- Give each child a bounded question, expected output, and evidence paths. Never ask a child to run model training/serving or other unauthorized model work.',
     '- Keep the lead context small: request a short conclusion plus file paths, then verify key claims yourself; do not import full child transcripts or dumps.',
     '- Subagents (`subagent_fanout`, `subagent`, `Agent`, `SubagentWorkflow`) are unrestricted across all harness modes. Collaborators may also recursively delegate separable scientific work inside the same owner, workspace, charter and permission scope.',
-    `- Use read/grep/find/ls for planning and verification. Managed collaborators must declare a plan or an indivisible-task reason before bulk work; coordinators wait for child receipts before completion.${restriction.readOnly ? ' In read-only mode, use only read-only commands and do not modify files.' : ''}`,
+    `- Use read/grep/find/ls for planning and verification. ${planning} Coordinators wait for child receipts before completion.${restriction.readOnly ? ' In read-only mode, use only read-only commands and do not modify files.' : ''}`,
   );
   if (caps.researchSession) {
     lines.push('- `research_session` is active for independent Pi processes with real parent links. Supply tasks when a collaborator receives several jobs; the server automatically dispatches that structured list.');
   }
   if (caps.researchDispatch) lines.push(
-    '- The lead decomposes the initial scope and obtains user confirmation, then submits `research_dispatch` action=plan. Branch owners autonomously plan their subsequent children inside the approved scope. A separate coordinator is optional, never mandatory.',
-    '- `research_dispatch` action=plan executes an already decomposed DAG, enforces dependencies and concurrency, and records child reports. Use stable planId on retries. For indivisible work record atomic with a reason; never substitute prose for an execution receipt.',
+    '- The lead submits the initial decomposition through `research_dispatch` action=plan. The tool handles confirmation when configured. Branch owners autonomously plan their subsequent children inside the approved scope.',
+    '- `research_dispatch` action=plan executes an already decomposed DAG, enforces dependencies and concurrency, and records child reports. Use stable planId on retries. When Plan-First applies to an indivisible task, record atomic with a reason.',
     '- Default dispatch replies are bounded summaries. Read selected evidence with status view=detail and planId/taskId; follow nextOffset for additional pages. Detailed child logs stay in child sessions/files. Wait for completion notifications; do not poll or re-run delegated work in the lead context.',
     '- Formal parent/child messages and direct-session reports use `research_communication`. Reply to exact request IDs; ack handled non-request messages. Keep only short findings and evidence references in parent contexts. Do not implement ad-hoc shell forwarding or file watchers.',
   );
   return lines.join('\n');
+}
+
+export function buildRouterGuidance(decision) {
+  if (!decision) return '';
+  return [
+    '【科研任务路由】',
+    `本轮推荐路径为 ${decision.route}，协作方式为 ${decision.topology}。请在已验证的任务范围和权限内执行。`,
+    ...(decision.requirePlanGate === false ? ['没有已声明的子任务时，直接执行即可，无需填写 atomic。'] : []),
+    '工程任务可用 scout 搜索、worker 执行、reviewer 或 evidence-auditor 复核。科研任务可用 research-literature 查证、research-theory 推导、research-numerics 验证、research-critic 审查。',
+    '系统鼓励把科研任务细分后提交到 Multi-Agent 队列，容量不足时可以安心排队。',
+    '同一已验证工作流内的 Agent 可跨计划自由通信。用 research_communication publish_finding 及时写入重要结论和中间发现，用 blackboard 查阅共享研究黑板。',
+    ...(decision.restrictions?.scope === 'target_only' ? ['按用户原话保留对指定目标的限制。'] : []),
+  ].join('\n');
 }
 
 export const SUBAGENT_ROUTING_ADDENDUM_START = '<!-- pi-subagent-routing:start -->';
@@ -335,9 +402,11 @@ function stripSubagentAddendum(text) {
  * Compact front-loaded routing block injected into `<addendum>` (ahead of
  * project_context and the large skills catalog) whenever `subagent` is active.
  */
-export function buildSubagentRoutingAddendum({ selectedTools, restrictions } = {}) {
+export function buildSubagentRoutingAddendum({ selectedTools, restrictions, routerDecision } = {}) {
   const caps = detectDelegationTools(selectedTools);
-  if (!caps.known || !caps.piSubagents) return '';
+  const routerGuidance = buildRouterGuidance(routerDecision);
+  if (!caps.piSubagents) return routerGuidance
+    ? [SUBAGENT_ROUTING_ADDENDUM_START, routerGuidance, SUBAGENT_ROUTING_ADDENDUM_END].join('\n') : '';
   const restriction = normalizeRestrictions(restrictions);
   const workerModel = MODEL_POLICY.tiers.worker.models[0];
   const commanderModel = MODEL_POLICY.tiers.commander.models[0];
@@ -345,6 +414,7 @@ export function buildSubagentRoutingAddendum({ selectedTools, restrictions } = {
   const research = caps.researchSession || caps.researchDispatch;
   const lines = [
     SUBAGENT_ROUTING_ADDENDUM_START,
+    ...(routerGuidance ? [routerGuidance] : []),
     '【Priority Subagent Dispatch Triggers (active in this session)】',
     ...batchGuidance(caps),
   ];
@@ -383,7 +453,7 @@ export function registerDelegationPolicy(pi, _options = {}) {
   };
   const update = (ctx, event, input) => {
     const key = keyFor(ctx);
-    const next = mergeDelegationEventRestrictions(restrictionsBySession.get(key), event, input);
+    const next = mergeDelegationEventRestrictions(restrictionsBySession.get(key), event, input, ctx);
     if (!restrictionsBySession.has(key) && restrictionsBySession.size >= 64) {
       restrictionsBySession.delete(restrictionsBySession.keys().next().value);
     }
@@ -398,7 +468,9 @@ export function registerDelegationPolicy(pi, _options = {}) {
     const opts = event?.systemPromptOptions;
     if (!opts || typeof opts !== 'object') return undefined;
     const base = stripSubagentAddendum(opts.appendSystemPrompt ?? '');
-    const block = buildSubagentRoutingAddendum({ selectedTools: opts.selectedTools, restrictions });
+    const block = buildSubagentRoutingAddendum({
+      selectedTools: opts.selectedTools, restrictions, routerDecision: getActiveRouterDecision(keyFor(ctx)),
+    });
     opts.appendSystemPrompt = block ? (base ? `${base}\n\n${block}` : block) : base;
     return undefined;
   });

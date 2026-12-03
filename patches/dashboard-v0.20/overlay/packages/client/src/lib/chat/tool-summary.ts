@@ -17,6 +17,7 @@ import {
   mdiFileDocumentOutline,
   mdiFilePlusOutline,
   mdiFolderSearchOutline,
+  mdiFormatListChecks,
   mdiFormatListBulleted,
   mdiMagnify,
   mdiPencil,
@@ -26,6 +27,7 @@ import {
   mdiWrenchOutline,
 } from "@mdi/js";
 import { t } from "../i18n/i18n.js";
+import { isPlanTool, parseTodoPlan } from "./session-plan.js";
 
 const COMM_OPAQUE_ID_RE = /^(?:(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,}|#[0-9a-f]{6,})$/i;
 const COMM_EMBEDDED_ID_RE = /(?<![a-z0-9])(?:(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|#[0-9a-f]{6,})(?![a-z0-9])/gi;
@@ -67,6 +69,11 @@ export const toolSummaries: Record<string, (args?: Record<string, unknown>) => s
 };
 
 export function getSummary(toolName: string, args?: Record<string, unknown>): string {
+  if (isPlanTool(toolName)) {
+    const plan = parseTodoPlan(args);
+    const completed = plan?.items.filter(item => item.status === "completed").length;
+    return plan ? `更新计划 · ${completed}/${plan.items.length} 完成` : "更新计划";
+  }
   const fn = toolSummaries[toolName];
   if (fn) return fn(args);
   return toolName;
@@ -105,5 +112,6 @@ export const toolIcons: Record<string, string> = {
 
 /** mdi icon path for a tool kind; generic wrench for unknown kinds. */
 export function getToolIcon(toolName: string): string {
+  if (isPlanTool(toolName)) return mdiFormatListChecks;
   return toolIcons[toolName] ?? mdiWrenchOutline;
 }

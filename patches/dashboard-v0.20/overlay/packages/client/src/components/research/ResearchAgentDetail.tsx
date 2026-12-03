@@ -26,7 +26,7 @@ import { Icon } from "@mdi/react";
 import { useApiBase } from "../../lib/api/api-context.js";
 import { MarkdownContent } from "../preview/MarkdownContent.js";
 import { executionRoleName, getSubagentRoleDisplayTitle } from "./ResearchExecutionPanels.js";
-import { cleanTaskHeadline, isOpaqueSessionId, readableLabel } from "./research-agent-labels.js";
+import { cleanTaskHeadline, isOpaqueSessionId, isResearchEvidencePath, modelTierLabel, readableLabel, researchRoleLabel } from "./research-agent-labels.js";
 import type { ConfiguredRole, ResearchRun, ResearchStep, ResearchExecution } from "./research-projection.js";
 
 export interface ResearchAgentInstance { run: ResearchRun; step: ResearchStep }
@@ -50,7 +50,7 @@ export function executionRecordStatus(row: ResearchExecution, stale = false): st
   return `${source} · ${researchStatusLabel(row.status)}`;
 }
 
-export function roleLabel(name: string): string { return name.replace(/^research-/, ""); }
+export function roleLabel(name: string): string { return researchRoleLabel(name, role => role.replace(/^research-/, "")); }
 export function instanceKey(instance: ResearchAgentInstance): string { return JSON.stringify([instance.run.runId, instance.step.key]); }
 
 export function formatTimestamp(value?: string | number | null): string {
@@ -122,6 +122,7 @@ export function ResearchAgentDetail({
   initialInstance,
   executions = [],
   allExecutions,
+  sessionTitles,
   cwd,
   initialExecution,
   observationsStale = false,
@@ -135,6 +136,7 @@ export function ResearchAgentDetail({
   initialInstance?: string;
   executions?: ResearchExecution[];
   allExecutions?: ResearchExecution[];
+  sessionTitles?: Readonly<Record<string, string>>;
   cwd?: string;
   initialExecution?: string;
   observationsStale?: boolean;
@@ -208,13 +210,17 @@ export function ResearchAgentDetail({
     execution?.kind === "native-subagent" || role.name.startsWith("research-")
       ? getSubagentRoleDisplayTitle(role.name)
       : roleLabel(role.name);
-  const sessionLabel = readableLabel(execution?.sessionId) || (isCaptain ? "主 Agent" : cleanTaskHeadline({ task: execution?.prompt }) || readableLabel(displayTitle) || "协作 Agent");
+  const taskHeadline = cleanTaskHeadline({ task: execution?.prompt });
+  const sessionTitle = execution?.sessionId && readableLabel(sessionTitles?.[execution.sessionId]);
+  const sessionLabel = readableLabel(execution?.sessionId) || (isCaptain ? "主 Agent" : taskHeadline || readableLabel(displayTitle) || "协作 Agent");
+  const sessionDisplayLabel = sessionTitle || taskHeadline || sessionLabel;
 
   // Parent Multi-Agent & Dispatched Child Subagent lineage
   const parentMultiAgent =
     execution?.parentExecutionId
       ? universe.find(ex => ex.id === execution.parentExecutionId)
       : undefined;
+  const parentRole = parentMultiAgent ? executionRoleName(parentMultiAgent) : "";
   const dispatchedChildSubagents =
     execution?.kind === "pi-session"
       ? universe.filter(ex => ex.kind === "native-subagent" && ex.parentExecutionId === execution.id)
@@ -229,8 +235,7 @@ export function ResearchAgentDetail({
   // Only evidence paths actually recorded for this execution are offered.
   const projectArtifacts = Array.from(new Set([
     ...(execution?.evidence ?? []), ...(activeInstance?.step.evidence ?? []),
-  ])).filter((item) => item && !item.startsWith("/") && !item.includes("\\") &&
-    !item.split("/").includes("..") && !/^[a-z]+:/i.test(item))
+  ])).filter(isResearchEvidencePath)
     .map((item) => ({ title: item, path: item, desc: "执行记录中关联的证据" }));
 
   // Send real-time correction prompt
@@ -312,7 +317,7 @@ export function ResearchAgentDetail({
 
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="truncate text-base font-bold text-[var(--text-primary)] tracking-tight">
+                <h3 className="truncate text-base font-bold text-[var(--text-primary)] tracking-tight" title={role.name}>
                   {displayTitle}
                 </h3>
 
@@ -352,6 +357,7 @@ export function ResearchAgentDetail({
               </div>
 
               <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-[var(--text-secondary)]">
+                {execution?.modelTier && <span className="research-node-tier">{modelTierLabel[execution.modelTier]}</span>}
                 <span>观测模型：<strong className="font-mono text-[var(--text-primary)] font-semibold">{execution?.observedModel ?? activeInstance?.step.observedModel ?? "未观测模型"}</strong></span>
                 <span>•</span>
                 <span>阶段：<strong className="text-[var(--text-primary)] font-semibold">{execution?.stage ?? activeInstance?.step.stage ?? "未登记"}</strong></span>
@@ -374,8 +380,8 @@ export function ResearchAgentDetail({
                 {parentMultiAgent && (
                   <>
                     <span>•</span>
-                    <span className="text-[var(--accent-text)] font-medium">
-                      派发父会话：{executionRoleName(parentMultiAgent)}
+                    <span className="text-[var(--accent-text)] font-medium" title={parentRole}>
+                      派发父会话：{roleLabel(parentRole)}
                     </span>
                   </>
                 )}
@@ -460,13 +466,12 @@ export function ResearchAgentDetail({
                     <button
                       type="button"
                       onClick={() => {
-                        const pTitle = executionRoleName(parentMultiAgent);
-                        onSelectExecution?.({ name: pTitle, skills: [] }, parentMultiAgent);
+                        onSelectExecution?.({ name: parentRole, skills: [] }, parentMultiAgent);
                       }}
                       className="win11-card-subtle w-full text-left p-2.5 border-l-[3px] border-l-[var(--accent-blue)] hover:bg-[var(--bg-hover)] transition-all"
                     >
                       <div className="flex items-center justify-between gap-2 text-xs font-bold text-[var(--accent-text)]">
-                        <span className="truncate">🤖 {executionRoleName(parentMultiAgent)}</span>
+                        <span className="truncate" title={parentRole}>🤖 {roleLabel(parentRole)}</span>
                         <Icon path={mdiOpenInNew} size={0.5} className="shrink-0" />
                       </div>
                     </button>
@@ -491,7 +496,7 @@ export function ResearchAgentDetail({
                             className="win11-card-subtle w-full text-left p-2 border-l-[3px] border-l-[var(--accent-purple)] hover:bg-[var(--bg-hover)] transition-all"
                           >
                             <div className="flex items-center justify-between gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                              <span className="truncate">
+                              <span className="truncate" title={subRoleName}>
                                 ⚡ #{idx + 1} · {getSubagentRoleDisplayTitle(subRoleName)}
                               </span>
                               <span className="shrink-0 font-mono text-[10px] text-[var(--accent-text)]">
@@ -530,8 +535,8 @@ export function ResearchAgentDetail({
 
                 <div className="win11-card-subtle p-2.5">
                   <div className="text-[10.5px] text-[var(--text-tertiary)] font-medium">会话通道 (Session)</div>
-                  <div className="mt-1 text-[11px] font-medium text-[var(--text-primary)] truncate" title={execution?.sessionId ? sessionLabel : undefined}>
-                    {execution?.sessionId ? sessionLabel : "未记录可投递的会话"}
+                  <div className="mt-1 text-[11px] font-medium text-[var(--text-primary)] truncate" title={execution?.sessionId ? sessionDisplayLabel : undefined}>
+                    {execution?.sessionId ? sessionDisplayLabel : "未记录可投递的会话"}
                   </div>
                 </div>
 
@@ -581,11 +586,13 @@ export function ResearchAgentDetail({
               <div data-testid="research-agent-configuration" className="win11-card-subtle p-3 text-xs space-y-1">
                 <div className="flex justify-between items-center text-[10.5px] text-[var(--text-tertiary)]">
                   <span>模型配置口径</span>
-                  <span className="font-mono">{execution?.observedModel ? "实际观测模型" : "静态声明模型"}</span>
+                  <span className="font-mono">{execution?.observedModel ? "实际观测模型" : execution?.requestedModel ? "请求模型" : "静态声明模型"}</span>
                 </div>
                 <div className="font-mono font-semibold text-[var(--text-primary)] break-all">
-                  {execution?.observedModel ?? role.model ?? "尚未观测"}
+                  {execution?.observedModel ?? execution?.requestedModel ?? role.model ?? "尚未观测"}
                 </div>
+                {execution?.observedModel && execution.requestedModel && execution.requestedModel !== execution.observedModel &&
+                  <div className="break-all text-[var(--text-secondary)]">请求模型 · {execution.requestedModel}</div>}
               </div>
 
               {/* Skills and tools */}
@@ -759,7 +766,7 @@ export function ResearchAgentDetail({
                 <div className="flex-1 min-w-0 max-w-4xl">
                   <div className="mb-2 ml-1 flex items-center justify-between text-xs text-[var(--text-secondary)]">
                     <span className="font-bold text-[var(--text-primary)] flex items-center gap-2">
-                      <span className="text-sm">{roleLabel(role.name)}</span>
+                      <span className="text-sm" title={role.name}>{roleLabel(role.name)}</span>
                       <span className="text-xs font-normal text-[var(--text-tertiary)]">已记录输出</span>
                     </span>
                     {outputText && <CopyButton text={outputText} />}

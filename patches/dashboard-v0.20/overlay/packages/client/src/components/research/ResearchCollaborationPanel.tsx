@@ -1,15 +1,14 @@
 import { Icon } from "@mdi/react";
-import { mdiChevronRight, mdiClose } from "@mdi/js";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { mdiClose } from "@mdi/js";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { DialogPortal } from "@blackbelt-technology/pi-dashboard-client-utils/DialogPortal";
 import { LayerHostProvider } from "@blackbelt-technology/pi-dashboard-client-utils/LayerPortal";
 import { useEscapeDismiss } from "@blackbelt-technology/pi-dashboard-client-utils/escape-stack";
 import { useFocusTrap } from "@blackbelt-technology/pi-dashboard-client-utils/useFocusTrap";
-import { ResearchAgentCanvas, type CanvasSessionCluster } from "./ResearchAgentCanvas.js";
-import { humanPlanTitle, planTaskStatusMeta, summarizePlan } from "./research-plan-topology.js";
-import { buildPlanLabelLookups, cleanTaskHeadline, readableLabel, resolveAgentLabel, type AgentLabelLookups } from "./research-agent-labels.js";
-import type { ConfiguredRole, ResearchExecution, ResearchProjection } from "./research-projection.js";
-import { researchStatusLabel } from "./ResearchAgentDetail.js";
+import { ResearchFlowBoard } from "./ResearchFlowBoard.js";
+import { humanPlanTitle, planTaskStatusMeta, tenurePlans } from "./research-plan-topology.js";
+import { buildPlanLabelLookups, cleanTaskHeadline, readableLabel, researchQueueWaitReasons, resolveAgentLabel, type AgentLabelLookups } from "./research-agent-labels.js";
+import type { ResearchProjection } from "./research-projection.js";
 import type {
   CollaborationNativeQueueItem,
   CollaborationPlan,
@@ -25,26 +24,16 @@ const title = (tenure: CollaborationTenure, id: string, labels: AgentLabelLookup
   { sessionId: id, taskId: tenure.snapshots[id]?.taskId, role: tenure.snapshots[id]?.role },
 );
 
-function tenurePlans(snapshot: CollaborationSnapshot, tenure: CollaborationTenure): CollaborationPlan[] {
-  const members = new Set(tenure.sessionIds.filter(id => !tenure.detachedSessionIds?.includes(id)));
-  return snapshot.plans.filter(plan => {
-    if (plan.tenureId) return plan.tenureId === tenure.id;
-    return members.has(plan.parentSessionId);
-  });
-}
 
 function collaborationLabels(
   snapshot: CollaborationSnapshot,
   planLabels: ReturnType<typeof buildPlanLabelLookups>,
-  tenure?: CollaborationTenure,
-  pooled?: AgentLabelLookups,
 ): AgentLabelLookups {
-  const sessionTitles: Record<string, string> = { ...pooled?.sessionTitles };
-  const sessionRoles: Record<string, string> = { ...pooled?.sessionRoles };
-  const sessionTaskLabels: Record<string, string> = { ...pooled?.sessionTaskLabels };
-  const sessionTaskIds: Record<string, string> = { ...pooled?.sessionTaskIds };
-  const tenures = tenure ? [tenure] : snapshot.tenures;
-  for (const row of tenures) {
+  const sessionTitles: Record<string, string> = {};
+  const sessionRoles: Record<string, string> = {};
+  const sessionTaskLabels: Record<string, string> = {};
+  const sessionTaskIds: Record<string, string> = {};
+  for (const row of snapshot.tenures) {
     for (const [sid, member] of Object.entries(row.snapshots ?? {})) {
       const name = readableLabel(member.title);
       const role = readableLabel(member.role);
@@ -58,7 +47,7 @@ function collaborationLabels(
   }
   return {
     ...planLabels,
-    mainSessionId: tenure?.mainSessionId ?? snapshot.currentMainSessionId,
+    mainSessionId: snapshot.currentMainSessionId,
     sessionTitles,
     sessionRoles: { ...planLabels.sessionRoles, ...sessionRoles },
     sessionTaskLabels: { ...sessionTaskLabels, ...planLabels.sessionTaskLabels },
@@ -66,94 +55,6 @@ function collaborationLabels(
   };
 }
 
-function tenureCommunications(
-  snapshot: CollaborationSnapshot,
-  tenure: CollaborationTenure,
-  plans: ReadonlyArray<CollaborationPlan>,
-) {
-  const all = snapshot.communications ?? [];
-  if (!all.length) return [];
-  const members = new Set(tenure.sessionIds);
-  const planIds = new Set(plans.map(plan => plan.id));
-  return all.filter(item => {
-    if (item.targetPlanId && planIds.has(item.targetPlanId)) return true;
-    return members.has(item.from) || members.has(item.to);
-  });
-}
-
-function tenureClusters(
-  tenure: CollaborationTenure,
-  projection: ResearchProjection,
-  plans: ReadonlyArray<CollaborationPlan> = [],
-  labels: AgentLabelLookups = {},
-): CanvasSessionCluster[] {
-  const members = new Set(tenure.sessionIds.filter(id => !tenure.detachedSessionIds?.includes(id)));
-  const observed = new Map(projection.executions.filter(row => row.kind === "pi-session" && row.sessionId).map(row => [row.sessionId, row]));
-  const taskBySessionId = new Map<string, { planId: string; task: CollaborationPlanTask }>();
-  for (const plan of plans) {
-    for (const task of plan.tasks) {
-      if (task.sessionId && !taskBySessionId.has(task.sessionId)) {
-        taskBySessionId.set(task.sessionId, { planId: plan.id, task });
-      }
-    }
-  }
-  const groups = new Map<string, ResearchExecution[]>();
-  for (const row of projection.executions) {
-    if (row.kind !== "native-subagent" || !row.parentExecutionId || !row.startedAt
-        || row.startedAt < tenure.startedAt || tenure.endedAt && row.startedAt >= tenure.endedAt) continue;
-    const entries = groups.get(row.parentExecutionId) ?? [];
-    entries.push(row);
-    groups.set(row.parentExecutionId, entries);
-  }
-  return [...members].map(id => {
-    const metadata = tenure.snapshots[id] ?? {};
-    const observation = observed.get(id);
-    const live = tenure.status === "current" ? observation : undefined;
-    const executionId = observation?.id ?? `session-${id}`;
-    const parentId = id !== tenure.mainSessionId && metadata.parentSessionId && members.has(metadata.parentSessionId) ? metadata.parentSessionId : undefined;
-    const linked = taskBySessionId.get(id);
-    const roleObj = { name: metadata.role || linked?.task.role || (id === tenure.mainSessionId ? "主 Agent" : "Multi-Agent"), skills: [] };
-    const sessionExec: ResearchExecution = {
-      ...live, id: executionId, sessionId: id, kind: "pi-session", source: live?.source ?? "workflow-record", evidence: live?.evidence ?? [],
-      status: metadata.status ?? live?.status ?? "unknown",
-      role: metadata.role ?? linked?.task.role ?? live?.role, observedModel: metadata.model ?? live?.observedModel,
-      parentExecutionId: parentId ? observed.get(parentId)?.id ?? `session-${parentId}` : undefined,
-    };
-    const childSubs = groups.get(executionId) ?? [];
-    const byRole = new Map<string, ResearchExecution[]>();
-    for (const row of childSubs) {
-      const role = row.role ?? "Subagent";
-      const entries = byRole.get(role) ?? [];
-      entries.push(row);
-      byRole.set(role, entries);
-    }
-    return { sessionExec, title: title(tenure, id, labels), sessionTitle: readableLabel(labels.sessionTitles?.[id]) || null, roleObj, isCaptain: id === tenure.mainSessionId,
-      origin: parentId ? "lead-agent-created" : id === tenure.mainSessionId ? "user-created" : "unknown",
-      creatorSessionId: parentId, creatorLabel: parentId ? title(tenure, parentId, labels) : undefined,
-      assignedRole: metadata.role ?? linked?.task.role,
-      planId: linked?.planId,
-      planTaskId: linked?.task.id ?? metadata.taskId,
-      dependsOn: linked?.task.dependsOn,
-      childSubs, childRoleGroups: [...byRole].map(([roleName, executions]) => ({
-        roleName, executions, roleObj: { name: roleName, skills: [] }, latest: executions[0]!,
-      })),
-    };
-  });
-}
-
-const waitReasons: Record<string, string> = {
-  capacity: "等待并发槽位",
-  dependencies: "等待前置任务",
-  "main-agent-not-selected": "待选主会话",
-  "research-session-concurrency-limit": "等待并发槽位",
-  "research-session-capacity-limit": "等待会话槽位",
-  "research-session-resident-limit": "等待常驻名额",
-  "research-session-memory-limit": "等待宿主机内存",
-  "research-session-resource-budget-unavailable": "等待主机资源",
-  "research-collaboration-multi-capacity": "等待 Multi-Agent 槽位",
-  "research-collaboration-subagent-capacity": "等待 Subagent 槽位",
-  "subagent-capacity": "等待 Subagent 槽位",
-};
 
 function sortPlanQueuedTasks(plan: CollaborationPlan): CollaborationPlanTask[] {
   return plan.tasks
@@ -382,7 +283,7 @@ function DispatchQueueModal({
                           ? "已暂停"
                           : depsPending
                             ? "等待前置任务"
-                            : waitReasons[reasonKey] ?? "等待调度";
+                            : researchQueueWaitReasons[reasonKey] ?? "等待调度";
                         const canStart = isCurrentTenure && snapshot.adopted && !pending && !paused && !depsPending;
                         const startTitle = !isCurrentTenure
                           ? "历史批次不可操作"
@@ -511,7 +412,7 @@ function DispatchQueueModal({
                         && snapshot.adopted;
                       return group.map((row, idx) => {
                         const roleName = row.role ?? "Subagent";
-                        const reasonText = waitReasons[row.queueReason ?? ""] ?? "等待 Subagent 槽位";
+                        const reasonText = researchQueueWaitReasons[row.queueReason ?? ""] ?? "等待 Subagent 槽位";
                         return (
                           <li key={row.id ?? row.requestId ?? `${parentKey}-${idx}`} className="win11-card-subtle flex flex-wrap items-start justify-between gap-2 p-2.5 text-xs">
                             <div className="min-w-0 flex-1 space-y-0.5">
@@ -918,35 +819,38 @@ export function ResearchDispatchQueueDrawer({
 export function ResearchCollaborationPanel({
   controller,
   projection,
+  objective,
+  sessionTitles,
+  sessionCosts,
   stale,
   visible,
   hideInlineToolbar = false,
   highlightedPlanId = null,
   onOpenQueue,
-  onAgent,
+  onOpenTodo,
+  onOpenSession,
+  onOpenEvidence,
 }: {
   controller: Controller;
   projection: ResearchProjection;
+  objective?: string | null;
+  sessionTitles: Readonly<Record<string, string>>;
+  sessionCosts?: Readonly<Record<string, number>>;
   stale: boolean;
   visible: boolean;
   hideInlineToolbar?: boolean;
   highlightedPlanId?: string | null;
   onOpenQueue?: (planId?: string) => void;
-  onAgent(role: ConfiguredRole, execution?: ResearchExecution): void;
+  onOpenTodo?: (planId: string) => void;
+  onOpenSession: (sessionId: string) => void;
+  onOpenEvidence?: (path: string) => void;
 }) {
   const { snapshot, pending, error } = controller;
   const [removing, setRemoving] = useState<{ tenureId: string; sessionId: string; name: string } | null>(null);
   const { multiPlans, multiQueuedCount, nativeQueued, incompleteCount } = getCollaborationQueueData(snapshot);
   const [localQueueOpen, setLocalQueueOpen] = useState(false);
   const [localFocusedPlanId, setLocalFocusedPlanId] = useState<string | null>(null);
-  const [expandedHistoricalIds, setExpandedHistoricalIds] = useState<Set<string>>(() => new Set());
-  const planLabels = useMemo(() => buildPlanLabelLookups(snapshot?.plans ?? []), [snapshot?.plans]);
-  const pooledLabels = useMemo(() => snapshot ? collaborationLabels(snapshot, planLabels) : {}, [snapshot, planLabels]);
-
-  useEffect(() => {
-    setRemoving(null);
-    setExpandedHistoricalIds(new Set());
-  }, [controller.scope]);
+  useEffect(() => { setRemoving(null); }, [controller.scope]);
 
   const handleOpenQueue = (planId?: string) => {
     if (onOpenQueue) {
@@ -957,21 +861,12 @@ export function ResearchCollaborationPanel({
     setLocalQueueOpen(true);
   };
 
-  const toggleHistoricalTenure = (tenureId: string) => {
-    setExpandedHistoricalIds(prev => {
-      const next = new Set(prev);
-      if (next.has(tenureId)) next.delete(tenureId);
-      else next.add(tenureId);
-      return next;
-    });
-  };
-
-  return <section className="space-y-2.5" data-testid="research-agent-topology">
-    {error && <p role="alert" className="research-warning text-xs">状态异常 · {error}</p>}
+  return <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-2.5" data-testid="research-agent-topology">
+    {error && <p role="alert" className="research-warning shrink-0 text-xs">状态异常 · {error}</p>}
     {!snapshot ? <p className="text-xs text-[var(--text-secondary)]">{error ? "等待同步协作状态。" : "加载协作状态…"}</p> : <>
       {!hideInlineToolbar && (
         <>
-          <div className="research-collab-toolbar">
+          <div className="research-collab-toolbar shrink-0">
             <Limits key={controller.scope} controller={controller} snapshot={snapshot} />
             <DispatchQueueSummary
               multiCount={multiQueuedCount}
@@ -996,104 +891,29 @@ export function ResearchCollaborationPanel({
           />
         </>
       )}
-      {removing && <div role="group" aria-label="确认移除节点" className="win11-card-subtle flex flex-wrap items-center gap-2 p-2.5 text-xs">
+      {removing && <div role="group" aria-label="确认移除节点" className="win11-card-subtle flex shrink-0 flex-wrap items-center gap-2 p-2.5 text-xs">
         <span>从本批次移除「{removing.name}」及下级节点？（原会话与聊天记录会保留）</span>
         <button type="button" className="research-workspace-action" disabled={pending} onClick={() => {
           void controller.change({ action: "detach", tenureId: removing.tenureId, sessionId: removing.sessionId }).then(ok => { if (ok) setRemoving(null); });
         }}>确认移除</button>
         <button type="button" className="research-workspace-action" disabled={pending} onClick={() => setRemoving(null)}>取消</button>
       </div>}
-      {!snapshot.currentTenureId && <p className="text-xs text-[var(--text-secondary)]">请先在上方选定主会话以建立协作拓扑。</p>}
-      {[...snapshot.tenures].reverse().filter(tenure => tenure.status !== "removed").map(tenure => {
-        const plans = tenurePlans(snapshot, tenure);
-        const communications = tenureCommunications(snapshot, tenure, plans);
-        const labels = collaborationLabels(snapshot, planLabels, tenure, pooledLabels);
-        const isHistorical = tenure.status === "historical";
-        const isExpanded = !isHistorical || expandedHistoricalIds.has(tenure.id);
-        const activeMembers = tenure.sessionIds.filter(id => !tenure.detachedSessionIds?.includes(id));
-        const tenureIncompleteCount = plans.reduce((sum, p) => {
-          const s = summarizePlan(p, tenure.mainSessionId);
-          return sum + s.blocked + s.failed;
-        }, 0);
-
-        return (
-        <section key={tenure.id} data-testid="research-collaboration-tenure" aria-label={`批次 #${tenure.ordinal}`}>
-          {!isExpanded ? (
-            <div
-              data-testid="historical-tenure-collapsed"
-              className="research-historical-tenure-collapsed"
-            >
-              <button
-                type="button"
-                className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                aria-expanded="false"
-                aria-label={`展开历史批次 #${tenure.ordinal} 拓扑图`}
-                onClick={() => toggleHistoricalTenure(tenure.id)}
-              >
-                <Icon path={mdiChevronRight} size={0.65} className="shrink-0 text-[var(--text-tertiary)]" />
-                <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                  批次 #{tenure.ordinal} · {title(tenure, tenure.mainSessionId, labels)}
-                </span>
-                <span className="shrink-0 rounded-full border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-2 py-0 text-[10.5px] font-medium text-[var(--text-secondary)]">
-                  历史
-                </span>
-                <span className="shrink-0 rounded-full bg-[var(--bg-tertiary)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                  {plans.length > 0 ? `Plan ${plans.length} · ` : ""}Multi-Agent {activeMembers.length}
-                </span>
-                {tenureIncompleteCount > 0 && (
-                  <span className="shrink-0 rounded-full border border-red-500/30 bg-red-500/10 px-2 py-0 text-[10px] font-medium text-[var(--accent-red)]">
-                    未完成 {tenureIncompleteCount}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                className="win11-btn shrink-0 px-2.5 py-1 text-[11px]"
-                aria-expanded="false"
-                onClick={() => toggleHistoricalTenure(tenure.id)}
-              >
-                展开拓扑
-              </button>
-            </div>
-          ) : (
-            <ResearchAgentCanvas
-              clusters={tenureClusters(tenure, projection, plans, labels)}
-              plans={plans}
-              communications={communications}
-              sessionTitles={labels.sessionTitles}
-              sessionRoles={labels.sessionRoles}
-              sessionTaskLabels={labels.sessionTaskLabels}
-              sessionTaskIds={labels.sessionTaskIds}
-              mainSessionId={tenure.mainSessionId}
-              showPlanGate={tenure.status === "current"}
-              highlightedPlanId={highlightedPlanId}
-              stale={tenure.status === "current" && stale}
-              overviewTitle="调度拓扑"
-              tenureTitle={`批次 #${tenure.ordinal} · ${title(tenure, tenure.mainSessionId, labels)}`}
-              tenureBadge={tenure.status === "current" ? "当前" : "历史"}
-              layout="tree"
-              visible={visible}
-              onAgent={onAgent}
-              statusLabel={researchStatusLabel}
-              roleLabel={role => role}
-              onRemoveSession={(sessionId, name) => setRemoving({ tenureId: tenure.id, sessionId, name })}
-              removalPending={pending}
-              onOpenQueue={handleOpenQueue}
-              onCollapse={isHistorical ? () => toggleHistoricalTenure(tenure.id) : undefined}
-              onJumpPlanTask={tenure.status === "current" ? (planId, taskId, queueRevision) => {
-                void controller.change({
-                  action: "start",
-                  sessionId: tenure.mainSessionId,
-                  planId,
-                  taskId,
-                  queueRevision: queueRevision ?? 0,
-                });
-              } : undefined}
-            />
-          )}
-        </section>
-        );
-      })}
+      <ResearchFlowBoard
+        key={controller.scope}
+        snapshot={snapshot}
+        projection={projection}
+        objective={objective}
+        sessionTitles={sessionTitles}
+        sessionCosts={sessionCosts}
+        onOpenSession={onOpenSession}
+        onOpenFile={onOpenEvidence}
+        onOpenQueue={onOpenQueue || !hideInlineToolbar ? handleOpenQueue : undefined}
+        onOpenTodo={onOpenTodo}
+        onRemoveSession={(tenureId, sessionId, name) => setRemoving({ tenureId, sessionId, name })}
+        highlightedPlanId={highlightedPlanId}
+        stale={stale}
+        visible={visible}
+      />
     </>}
   </section>;
 }

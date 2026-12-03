@@ -19,6 +19,16 @@ function instance(key: string, childRunId: string): ResearchAgentInstance {
 afterEach(() => { cleanup(); map.clear(); navigate.mockClear(); vi.unstubAllGlobals(); });
 
 describe("ResearchAgentDetail", () => {
+  it("shows the original session title and translates its role", () => {
+    const title = "Na掺杂空位 | 显式占位方法查新";
+    const execution: ResearchExecution = { id: "run", sessionId: "session-1", kind: "pi-session",
+      status: "idle", source: "workflow-record", evidence: [] };
+    render(<ResearchAgentDetail role={{ name: "research-literature", skills: [] }} instances={[]} executions={[execution]}
+      sessionTitles={{ "session-1": title }} onClose={vi.fn()} />);
+    expect(screen.getByTitle(title).textContent).toBe(title);
+    expect(screen.getByRole("heading", { name: "文献调研" }).getAttribute("title")).toBe("research-literature");
+  });
+
   it("labels an unnamed session in details and correction receipts while routing to its real ID", async () => {
     const uuid = "01a226dd-3fcd-7583-804a-ba3e3a416eeb";
     const execution: ResearchExecution = { id: `session-${uuid}`, sessionId: uuid, prompt: "目标：Ba 端点验证。", kind: "pi-session",

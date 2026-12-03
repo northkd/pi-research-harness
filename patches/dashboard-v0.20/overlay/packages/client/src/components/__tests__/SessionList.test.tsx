@@ -1,5 +1,5 @@
 import type { DashboardSession } from "@blackbelt-technology/pi-dashboard-shared/types.js";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type React from "react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -39,6 +39,9 @@ beforeEach(() => {
 });
 
 afterEach(() => cleanup());
+
+const folderRow = (cwd: string) => screen.getByTestId(`folder-home-row-${cwd}`);
+const openFolderMenu = (cwd: string) => fireEvent.contextMenu(folderRow(cwd));
 
 function makeSession(overrides: Partial<DashboardSession> = {}): DashboardSession {
   return {
@@ -95,10 +98,7 @@ describe("SessionList spawn button", () => {
     expect(btn).toBeTruthy();
   });
 
-  it("renders spawn button even when onSpawnSession is not provided (no-op click)", () => {
-    // FolderActionBar always renders the Session button; when the parent
-    // doesn't supply onSpawnSession, clicking it is a no-op (onSpawnSession?.()
-    // in SessionList). This is the current stable behavior.
+  it("omits the new session button when no spawn handler is wired", () => {
     render(
       <TestRouter>
         <ThemeProvider>
@@ -109,7 +109,7 @@ describe("SessionList spawn button", () => {
         </ThemeProvider>
       </TestRouter>,
     );
-    expect(screen.getByTestId("folder-spawn-session-btn")).toBeTruthy();
+    expect(screen.queryByTestId("folder-spawn-session-btn")).toBeNull();
   });
 
   it("should call onSpawnSession with cwd when clicked", () => {
@@ -138,8 +138,7 @@ describe("SessionList spawn button", () => {
         </ThemeProvider>
       </TestRouter>,
     );
-    expect(container.querySelector(".group-collapse.expanded")).toBeTruthy();
-    expect(container.querySelector(".group-collapse.collapsed")).toBeNull();
+    expect(container.querySelector('[data-testid="folder-body-/my/project"]')).toBeTruthy();
   });
 });
 
@@ -159,11 +158,11 @@ describe("SessionList elevated spawn buttons", () => {
       </TestRouter>,
     );
     expect(container.querySelector('[data-testid="folder-body-/my/project"]')).toBeNull();
-    const cluster = screen.getByTestId("folder-header-cluster-/my/project");
+    const cluster = screen.getByTestId("folder-home-row-/my/project");
     expect(cluster.querySelector('[data-testid="folder-spawn-session-btn"]')).toBeTruthy();
     fireEvent.click(screen.getByTestId("folder-spawn-session-btn"));
     expect(onSpawn).toHaveBeenCalledWith("/my/project");
-    expect(container.querySelector(".group-collapse.expanded")).toBeTruthy();
+    expect(container.querySelector('[data-testid="folder-body-/my/project"]')).toBeTruthy();
   });
 
   it("renders spawn buttons for a pinned folder with 0 sessions", () => {
@@ -182,7 +181,7 @@ describe("SessionList elevated spawn buttons", () => {
     expect(screen.getByTestId("folder-spawn-session-btn")).toBeTruthy();
   });
 
-  it("places compact + button in folder header cluster without CREATE divider inside folder body", () => {
+  it("keeps the plus button in the folder row above the session list", () => {
     const { container } = render(
       <TestRouter>
         <ThemeProvider>
@@ -197,11 +196,11 @@ describe("SessionList elevated spawn buttons", () => {
     const body = container.querySelector('[data-testid="folder-body-/my/project"]');
     expect(body).toBeTruthy();
     expect(body?.querySelector('[data-testid="folder-spawn-session-btn"]')).toBeNull();
-    const cluster = container.querySelector('[data-testid="folder-header-cluster-/my/project"]');
+    const cluster = container.querySelector('[data-testid="folder-home-row-/my/project"]');
     expect(cluster?.querySelector('[data-testid="folder-spawn-session-btn"]')).toBeTruthy();
   });
 
-  it("keeps the compact folder neutral and restores the original tint in comfortable density", () => {
+  it("switches density while keeping both folder styles flat", () => {
     const { container } = render(
       <TestRouter>
         <ThemeProvider>
@@ -215,15 +214,13 @@ describe("SessionList elevated spawn buttons", () => {
         </ThemeProvider>
       </TestRouter>,
     );
-    // Top-level (non-workspace) folder body carries the accent-tinted inline
-    // background (color-mix on --accent-blue); a workspace folder does not.
-    const rootBody = container.querySelector('[data-testid="folder-body-/root/proj"]') as HTMLElement | null;
-    expect(rootBody).toBeTruthy();
-    expect(rootBody?.getAttribute("style") ?? "").not.toContain("--accent-blue");
+    const shell = container.querySelector(".session-nav-shell");
+    expect(shell?.getAttribute("data-density")).toBe("compact");
+    fireEvent.click(screen.getByTestId("navigation-utilities-toggle"));
     fireEvent.click(screen.getByRole("button", { name: "Comfortable" }));
-    expect(rootBody?.getAttribute("style") ?? "").toContain("--accent-blue");
-    const workspaceBody = container.querySelector('[data-testid="folder-body-/ws/proj"]');
-    expect(workspaceBody?.getAttribute("style") ?? "").not.toContain("--accent-blue");
+    expect(shell?.getAttribute("data-density")).toBe("comfortable");
+    expect(folderRow("/root/proj").getAttribute("style")).toBeNull();
+    expect(folderRow("/ws/proj").getAttribute("style")).toBeNull();
   });
 });
 
@@ -429,7 +426,7 @@ describe("SessionList header layout", () => {
 });
 
 describe("SessionList dashboard add buttons", () => {
-  it("renders the Add Folder button as first list item and calls onOpenPinDialog", () => {
+  it("renders the Add Folder button beside the filters and calls onOpenPinDialog", () => {
     const onOpenPinDialog = vi.fn();
     render(
       <TestRouter>
@@ -520,7 +517,7 @@ describe("SessionList add-to-workspace affordance", () => {
       </TestRouter>,
     );
     // Now hosted inside the folder actions menu. See change: add-folder-actions-menu.
-    fireEvent.click(screen.getByTestId("folder-actions-menu-/root/proj"));
+    openFolderMenu("/root/proj");
     const btn = screen.getByTestId("add-to-workspace-btn-/root/proj");
     expect(btn.textContent).toContain("Workspace");
     expect(btn.textContent).not.toContain("+ws");
@@ -539,7 +536,7 @@ describe("SessionList add-to-workspace affordance", () => {
         </ThemeProvider>
       </TestRouter>,
     );
-    fireEvent.click(screen.getByTestId("folder-actions-menu-/root/proj"));
+    openFolderMenu("/root/proj");
     fireEvent.click(screen.getByTestId("add-to-workspace-btn-/root/proj"));
     // The menu surfaces the "+ New workspace…" entry.
     expect(screen.getByText("+ New workspace…")).toBeTruthy();
@@ -556,7 +553,7 @@ describe("SessionList add-to-workspace affordance", () => {
         </ThemeProvider>
       </TestRouter>,
     );
-    fireEvent.click(screen.getByTestId("folder-actions-menu-/root/proj"));
+    openFolderMenu("/root/proj");
     expect(screen.queryByTestId("add-to-workspace-btn-/root/proj")).toBeNull();
   });
 });
@@ -704,7 +701,7 @@ describe("SessionList folder-home open affordance", () => {
     return { cwd };
   }
 
-  it("renders NO dedicated open icon on a pinned row (the row itself is the affordance)", () => {
+  it("opens the folder home from the menu on a pinned row", () => {
     const { cwd } = renderPinned();
     expect(screen.queryByTestId(`folder-open-home-${cwd}`)).toBeNull();
     expect(screen.getByTestId(`folder-home-row-${cwd}`)).toBeTruthy();
@@ -714,7 +711,8 @@ describe("SessionList folder-home open affordance", () => {
     const { cwd } = renderPinned();
     // Expanded row shows the spawn/action bar; collapsing would hide it.
     expect(screen.getByTestId("folder-spawn-session-btn")).toBeTruthy();
-    fireEvent.click(screen.getByTestId(`folder-home-row-${cwd}`));
+    openFolderMenu(cwd);
+    fireEvent.click(screen.getByTestId("folder-menu-item-folder-home"));
     expect(screen.getByTestId("loc").textContent).toBe(`/folder/${encodeFolderPath(cwd)}`);
     // stopPropagation kept the collapse toggle from firing: still expanded.
     expect(screen.getByTestId("folder-spawn-session-btn")).toBeTruthy();
@@ -724,10 +722,11 @@ describe("SessionList folder-home open affordance", () => {
   // the directory home (like clicking a session card selects its session).
   // Collapse moved solely to the chevron, so the row navigates AND stays
   // expanded.
-  it("clicking the whole header row navigates to the folder home without collapsing", () => {
+  it("the folder home menu item navigates without collapsing", () => {
     const { cwd } = renderPinned();
     expect(screen.getByTestId("folder-spawn-session-btn")).toBeTruthy();
-    fireEvent.click(screen.getByTestId(`folder-home-row-${cwd}`));
+    openFolderMenu(cwd);
+    fireEvent.click(screen.getByTestId("folder-menu-item-folder-home"));
     expect(screen.getByTestId("loc").textContent).toBe(`/folder/${encodeFolderPath(cwd)}`);
     // Row navigates but does not collapse: the chevron owns collapse now.
     expect(screen.getByTestId("folder-spawn-session-btn")).toBeTruthy();
@@ -775,7 +774,8 @@ describe("SessionList workspace-folder open affordance (enable-workspace-folder-
     const { cwd } = renderWorkspaceFolder();
     // Expanded row shows the spawn/action bar; collapsing would hide it.
     expect(screen.getByTestId("folder-spawn-session-btn")).toBeTruthy();
-    fireEvent.click(screen.getByTestId(`folder-home-row-${cwd}`));
+    openFolderMenu(cwd);
+    fireEvent.click(screen.getByTestId("folder-menu-item-folder-home"));
     expect(screen.getByTestId("loc").textContent).toBe(`/folder/${encodeFolderPath(cwd)}`);
     // stopPropagation kept the collapse toggle from firing: still expanded.
     expect(screen.getByTestId("folder-spawn-session-btn")).toBeTruthy();
@@ -799,7 +799,8 @@ describe("SessionList workspace-folder open affordance (enable-workspace-folder-
       </Router>,
     );
     expect(screen.queryByTestId(`folder-open-home-${cwd}`)).toBeNull();
-    fireEvent.click(screen.getByTestId(`folder-home-row-${cwd}`));
+    openFolderMenu(cwd);
+    fireEvent.click(screen.getByTestId("folder-menu-item-folder-home"));
     expect(screen.getByTestId("loc").textContent).toBe(`/folder/${encodeFolderPath(cwd)}`);
   });
 });
@@ -833,7 +834,7 @@ describe("SessionList add-to-workspace button", () => {
 
   /** The affordance now lives inside the folder actions menu. See change: add-folder-actions-menu. */
   function openMenu() {
-    fireEvent.click(screen.getByTestId(`folder-actions-menu-${CWD}`));
+    openFolderMenu(CWD);
   }
 
   it("renders a labelled pill whose accessible name carries the add-to-workspace verb", () => {
@@ -922,13 +923,13 @@ describe("SessionList add-to-workspace button", () => {
   // E1 (migrated) — the cluster used to be exactly
   // `[folder-urgency-sort, add-to-workspace-btn, folder-open-home, unpin-dir-btn]`.
   // add-folder-actions-menu collapses all four into ONE trigger.
-  it("the header action cluster contains compact + button and the folder actions menu trigger", () => {
+  it("the folder row contains the toggle and one plus button", () => {
     renderList();
-    const cluster = screen.getByTestId(`folder-header-cluster-${CWD}`);
+    const cluster = screen.getByTestId(`folder-home-row-${CWD}`);
     const ids = Array.from(cluster.querySelectorAll("button[data-testid]")).map((b) =>
       b.getAttribute("data-testid"),
     );
-    expect(ids).toEqual(["folder-spawn-worktree-btn", `folder-actions-menu-${CWD}`, "folder-spawn-session-btn"]);
+    expect(ids).toEqual(["folder-toggle-btn", "folder-spawn-session-btn"]);
   });
 
   // The open menu is absolutely positioned inside the folder header card; any
@@ -944,23 +945,11 @@ describe("SessionList add-to-workspace button", () => {
     expect(clipping).toEqual([]);
   });
 
-  it("the cluster never wraps and the parent path yields before the folder name", () => {
+  it("the folder leaf has a full-path tooltip", () => {
     renderList();
-    const cluster = screen.getByTestId(`folder-header-cluster-${CWD}`);
-    // flex:none + white-space:nowrap — the cluster absorbs no squeeze.
-    expect(cluster.className).toMatch(/\bflex-none\b/);
-    expect(cluster.className).toMatch(/\bwhitespace-nowrap\b/);
-    // The name region is the shrinkable one.
-    const name = screen.getByTestId(`folder-header-name-${CWD}`);
-    expect(name.className).toMatch(/\bmin-w-0\b/);
-    // Parent path collapses first (flex-basis 0); the leaf grows to fill the
-    // remaining row so it shows in full at the default 288px rail rather than
-    // being pinned to a 6ch floor. See change: sidebar-density-and-truncation-fixes.
-    const parent = screen.getByTestId(`folder-header-parent-${CWD}`);
     const leaf = screen.getByTestId(`folder-header-leaf-${CWD}`);
-    expect(parent.className).toMatch(/flex-\[0_1_0\]/);
-    expect(parent.className).toMatch(/min-w-0/);
-    expect(leaf.className).toMatch(/flex-\[1_1_auto\]/);
+    expect(leaf.textContent).toBe(CWD.split("/").at(-1));
+    expect(leaf.getAttribute("title")).toBe(CWD);
   });
 });
 
@@ -996,7 +985,7 @@ describe("SessionCard add-to-workspace icon button", () => {
 
   it("the folder actions menu is the only place the affordance lives", () => {
     renderList();
-    fireEvent.click(screen.getByTestId(`folder-actions-menu-${CWD}`));
+    openFolderMenu(CWD);
     expect(screen.getAllByTestId(`add-to-workspace-btn-${CWD}`)).toHaveLength(1);
   });
 });
@@ -1033,16 +1022,16 @@ describe("SessionList folder actions menu", () => {
   }
 
   function openMenu(cwd = CWD) {
-    fireEvent.click(screen.getByTestId(`folder-actions-menu-${cwd}`));
+    openFolderMenu(cwd);
     return screen.getByTestId(`folder-actions-menu-panel-${cwd}`);
   }
 
   // E1 — the trailing cluster holds compact spawn controls + actions menu trigger, and none of the old buttons.
-  it("E1: the trailing cluster holds compact spawn + actions menu and none of the old buttons", () => {
+  it("E1: the row holds only disclosure and the compact spawn action", () => {
     renderList({ pinnedDirectories: [CWD], onUnpinDirectory: () => {}, onCreateWorkspace: () => {} });
-    const cluster = screen.getByTestId(`folder-header-cluster-${CWD}`);
+    const cluster = screen.getByTestId(`folder-home-row-${CWD}`);
     expect(cluster.querySelector('[data-testid="folder-spawn-session-btn"]')).toBeTruthy();
-    expect(screen.getByTestId(`folder-actions-menu-${CWD}`)).toBeTruthy();
+    expect(within(cluster).getAllByRole("button")).toHaveLength(2);
     for (const id of [
       `folder-urgency-sort-${CWD}`,
       `add-to-workspace-btn-${CWD}`,
@@ -1132,10 +1121,10 @@ describe("SessionList folder actions menu", () => {
         </ThemeProvider>
       </Router>,
     );
-    fireEvent.click(screen.getByTestId("folder-actions-menu-/a"));
+    openFolderMenu("/a");
     expect(screen.getByTestId("folder-actions-menu-panel-/a")).toBeTruthy();
     expect(screen.queryByTestId("folder-actions-menu-panel-/b")).toBeNull();
-    fireEvent.click(screen.getByTestId("folder-actions-menu-/b"));
+    openFolderMenu("/b");
     expect(screen.getByTestId("folder-actions-menu-panel-/b")).toBeTruthy();
     expect(screen.queryByTestId("folder-actions-menu-panel-/a")).toBeNull();
   });
@@ -1163,20 +1152,18 @@ describe("SessionList folder actions menu", () => {
     expect(onUnpinDirectory).toHaveBeenCalledWith(CWD);
   });
 
-  // E12 — the pinned state is an inert indicator, not a control.
-  it("E12: a pinned folder shows a non-interactive pin indicator", () => {
+  it("the menu offers unpin and remove for a pinned folder", () => {
     renderList({ pinnedDirectories: [CWD], onUnpinDirectory: () => {} });
-    const indicator = screen.getByTestId(`folder-pinned-indicator-${CWD}`);
-    expect(indicator.tagName).not.toBe("BUTTON");
-    expect(indicator.querySelector("button")).toBeNull();
-    expect(indicator.hasAttribute("tabindex")).toBe(false);
-    expect(indicator.getAttribute("aria-hidden")).toBe("true");
+    openMenu();
+    expect(screen.getByTestId("folder-menu-item-pin").textContent).toContain("Unpin");
+    expect(screen.getByTestId("folder-menu-item-remove-folder")).toBeTruthy();
   });
 
-  // E13 — no indicator when unpinned.
-  it("E13: an unpinned folder renders no pin indicator", () => {
+  it("the menu offers pin for an unpinned folder", () => {
     renderList({ onPinDirectory: () => {} });
-    expect(screen.queryByTestId(`folder-pinned-indicator-${CWD}`)).toBeNull();
+    openMenu();
+    expect(screen.getByTestId("folder-menu-item-pin").textContent).toContain("Pin");
+    expect(screen.queryByTestId("folder-menu-item-remove-folder")).toBeNull();
   });
 
   // E14 — accepted duplication: the menu's remove item and the
@@ -1249,28 +1236,14 @@ describe("SessionList folder actions menu", () => {
     expect(buildFolderSettingsUrl(cwd)).toBe(`/folder/${encodeFolderPath(cwd)}/settings`);
   });
 
-  // X3 — the trigger's click does not reach the navigating header row.
-  it("X3: activating the trigger neither navigates nor collapses", () => {
+  it("X3: opening the menu keeps the current page and expanded folder", () => {
     renderList({ onPinDirectory: () => {} });
-    expect(screen.getByTestId("folder-spawn-session-btn")).toBeTruthy();
     openMenu();
     expect(screen.getByTestId("loc").textContent).toBe("/");
-    // Still expanded — collapse did not toggle.
-    expect(screen.getByTestId("folder-spawn-session-btn")).toBeTruthy();
-  });
-
-  // The leaf name reads as a link on hover (3.10).
-  it("the folder leaf name carries a hover affordance", () => {
-    renderList();
-    const leaf = screen.getByTestId(`folder-header-leaf-${CWD}`);
-    expect(leaf.className).toMatch(/group-hover:underline/);
+    expect(within(folderRow(CWD)).getByTestId("folder-toggle-btn").getAttribute("aria-expanded")).toBe("true");
   });
 });
 
-// add-folder-actions-menu (CodeRabbit review) — deleting `folder-open-home`
-// removed the only FOCUSABLE open control, so the whole-row navigation had no
-// keyboard route. The name region carries link semantics; the row itself cannot,
-// because it also hosts the menu trigger and a button may not nest in a link.
 describe("SessionList folder header keyboard accessibility", () => {
   const CWD = "/home/user/project";
 
@@ -1291,26 +1264,21 @@ describe("SessionList folder header keyboard accessibility", () => {
     );
   }
 
-  it("the folder name exposes link semantics and is focusable", () => {
+  it("the folder disclosure is focusable", () => {
     renderList();
-    const name = screen.getByTestId(`folder-header-name-${CWD}`);
-    expect(name.getAttribute("role")).toBe("link");
-    expect(name.getAttribute("tabindex")).toBe("0");
+    const button = within(folderRow(CWD)).getByRole("button");
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("Enter on the focused folder name navigates to the directory home", () => {
+  it("Shift+F10 opens the folder home action for keyboard users", () => {
     renderList();
-    const name = screen.getByTestId(`folder-header-name-${CWD}`);
-    name.focus();
-    expect(document.activeElement).toBe(name);
-    fireEvent.keyDown(name, { key: "Enter" });
+    const button = within(folderRow(CWD)).getByRole("button");
+    button.focus();
+    fireEvent.keyDown(button, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByTestId("folder-menu-item-folder-home"));
     expect(screen.getByTestId("loc").textContent).toBe(`/folder/${encodeFolderPath(CWD)}`);
-  });
-
-  it("the menu trigger is not nested inside the link region", () => {
-    renderList();
-    const name = screen.getByTestId(`folder-header-name-${CWD}`);
-    expect(name.querySelector(`[data-testid="folder-actions-menu-${CWD}"]`)).toBeNull();
   });
 });
 
@@ -1329,25 +1297,18 @@ describe("SessionList folder header liveness surface", () => {
     );
   }
 
-  it("the capsule is the folder header's only liveness surface (test-plan #E15)", () => {
+  it("project tools still show the per-status folder counts", () => {
     renderList([
       makeSession({ id: "s1", cwd: CWD, status: "idle" }),
       makeSession({ id: "s2", cwd: CWD, status: "streaming" }),
-      makeSession({ id: "s3", cwd: CWD, status: "idle" }),
     ]);
-
-    // The capsule renders — unconditional on collapse state.
-    expect(screen.getByTestId(`folder-status-capsule-${CWD}`)).toBeTruthy();
-
-    // The three surfaces it replaced are gone.
-    expect(screen.queryByTestId("folder-needs-you-pill")).toBeNull();
-    expect(screen.queryByTestId("folder-status-rollup")).toBeNull();
-    // No raw `(N)` session count anywhere in the header.
-    const header = screen.getByTestId(`folder-header-name-${CWD}`).parentElement;
-    expect(header?.textContent).not.toMatch(/\(\d+\)/);
+    expect(within(folderRow(CWD)).queryByTestId(`folder-status-capsule-${CWD}`)).toBeNull();
+    openFolderMenu(CWD);
+    fireEvent.click(screen.getByTestId("folder-menu-item-project-tools"));
+    expect(within(screen.getByRole("dialog")).getByTestId(`folder-status-capsule-${CWD}`)).toBeTruthy();
   });
 
-  it("renders no capsule for an all-ended folder, which still discloses its count (test-plan #E5)", () => {
+  it("the ended fold discloses history excluded from the project tools status counts", () => {
     // The folder must actually RENDER for the capsule's absence to be
     // attributable to the capsule: asserting it on a folder SessionList has
     // filtered away entirely proves nothing. A live session in the same folder
@@ -1359,7 +1320,8 @@ describe("SessionList folder header liveness surface", () => {
     ]);
 
     // The folder rendered.
-    expect(screen.getByTestId(`folder-header-name-${CWD}`)).toBeTruthy();
+    openFolderMenu(CWD);
+    fireEvent.click(screen.getByTestId("folder-menu-item-project-tools"));
 
     // Ended sessions are excluded from every segment: the capsule counts only
     // the one live session, never 3.

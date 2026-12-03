@@ -30,6 +30,99 @@ export interface ResWorkflowConnection {
   adopted: boolean;
 }
 
+export type ResearchRouterModelChannel = 'oc' | 'sqface' | 'official';
+export type ResearchRouterChannel = ResearchRouterModelChannel | 'fallback-rule';
+
+export interface ResearchRouterDecisionLink {
+  decisionId: string;
+  decidedAt: string;
+  routerModelObserved: string | null;
+  providerChannel: ResearchRouterChannel;
+  route: 'direct' | 'subagent_fanout' | 'subagent_parallel' | 'research_dispatch';
+  topology: 'none' | 'independent_fanout' | 'staged_handoff' | 'open_collaboration' | 'blind_then_critique';
+  reason: string;
+  fallbackUsed: boolean;
+  latencyMs: number;
+}
+
+export interface RouterDecisionRecord extends ResearchRouterDecisionLink {
+  schema: 'pi-research-router.v1';
+  sessionId: string;
+  restrictions: {
+    noDelegate: boolean;
+    readOnly: boolean;
+    exportLimited: boolean;
+    scope: 'none' | 'target_only' | 'session_wide';
+    resume: { delegation: boolean; readOnly: boolean; export: boolean };
+  };
+  requirePlanGate: boolean;
+  autoApproveDispatch: boolean;
+  encourageQueueing: boolean;
+  confidence: number;
+  suggestedUnits: Array<{
+    id: string;
+    channel: 'multi_agent' | 'subagent_fanout' | 'subagent';
+    role: string;
+    stage: string;
+    tier: 'intelligence' | 'commander' | 'worker';
+    dependsOn: string[];
+    goalHint: string;
+    commHint?: string;
+  }>;
+  routerModelRequested: string | null;
+  attempts: Array<{
+    model: string;
+    channel: ResearchRouterModelChannel;
+    ok: boolean;
+    status: number | null;
+    latencyMs: number;
+    error?: 'circuit-open' | 'thinking-unsupported' | 'http-error' | 'invalid-response' | 'timeout' | 'network';
+  }>;
+}
+
+export interface ResearchRouterState {
+  policyModels: Array<{ id: string; channel: ResearchRouterModelChannel; label: string }>;
+  latestDecision: RouterDecisionRecord | null;
+  recentDecisions: RouterDecisionRecord[];
+  activeChannel: ResearchRouterChannel | null;
+  totalDecisions: number;
+}
+
+export interface ResearchBlackboardEntry {
+  id: string;
+  requestId?: string;
+  category: 'conclusion' | 'finding' | 'dead-end' | 'artifact' | 'open-question';
+  title: string;
+  summary: string;
+  evidence: string[];
+  tags: string[];
+  authorSessionId: string;
+  authorRole: string;
+  planId?: string;
+  taskId?: string;
+  source: 'explicit' | 'report' | 'decision' | 'communication';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResearchBlackboardSnapshot {
+  entries: ResearchBlackboardEntry[];
+  counts: { total: number; conclusion: number; finding: number; deadEnd: number; artifact: number; openQuestion: number };
+  updatedAt: string | null;
+}
+
+export interface ResearchCommunicationMetadata {
+  intent: 'handoff' | 'challenge' | 'verify' | 'correction' | 'conclusion' | 'question' | 'progress' | null;
+  crossPlan: boolean;
+  edgeKind: 'parent-child' | 'peer' | 'cross-plan-peer';
+  sourceRole: string | null;
+  targetRole: string | null;
+  sourcePlanId: string | null;
+  targetPlanId: string | null;
+  sourceTaskId: string | null;
+  targetTaskId: string | null;
+}
+
 export interface ResWorkflowParticipantRequest {
   cwd: string;
   sessionId: string;

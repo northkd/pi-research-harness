@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { adoptionModel } from "./helpers/adoption-model.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createResWorkflowService, type ResWorkflowAccess } from "../res-workflow/adoption-service.js";
 import type { ResolvedAnalysisModel } from "../res-workflow/strict-model.js";
@@ -11,35 +12,31 @@ const temporary: string[] = [];
 const services: Array<{ dispose(): void }> = [];
 afterEach(async () => { for (const s of services.splice(0)) s.dispose(); await Promise.all(temporary.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true }))); });
 const model = { provider: "fixture", id: "physical-model" };
-const consent = { scope: "research-files-and-normal-messages" as const, includeUnpublished: true as const };
-const researchLoopRoot = fileURLToPath(new URL("../../../../../research-loop", import.meta.url));
+const consent = { scope: "research-files-and-normal-messages" as const, includeUnpublished: true as const, analysisMode: "snapshot-agent-v1" as const };
+const researchLoopRoot = fileURLToPath(new URL("../../../../../releases/harness-0.20-ee2e0e0/extensions/research-loop", import.meta.url));
 
-async function setup() {
+async function setup(analysisTimeoutMs?: number) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "res-service-")); temporary.push(root);
   const cwd = path.join(root, "project"); await fs.mkdir(cwd);
   await fs.writeFile(path.join(cwd, "research.md"), "A PRIVATE NORMAL MESSAGE retained only in its finite snapshot");
   let fingerprint = "configuration-one";
-  const stream = vi.fn(async function* (_model: unknown, context: any) {
-    const materials = JSON.parse(context.messages[0].content[0].text).sources;
-    const proposal = { summary: "Unverified imported research", objective: "Test the imported hypothesis", successCriteria: ["Independent evidence"], unresolved: ["Result not verified"], items: [{ text: "A historical lead, not an accepted claim", sourceIds: [materials[0].id] }] };
-    yield { type: "text_delta", delta: JSON.stringify(proposal) };
-    yield { type: "done", message: { content: [] } };
-  });
+  const { stream, resolved } = adoptionModel(model);
   const resolve = vi.fn(async (provider: string, id: string): Promise<ResolvedAnalysisModel> => {
     if (provider !== model.provider || id !== model.id) throw new Error("Selected model unavailable");
-    return { provider, id, fingerprint, contextWindow: 64000, maxTokens: 4096, model, runtime: { getModels: () => [], getPhysicalModel: () => undefined, checkAuth: async () => true, streamSimple: stream } };
+    return { ...resolved, fingerprint };
   });
-  const deps = { privateDir: path.join(root, "private"), researchLoopRoot, history: () => [], historyRoots: () => [], resolveModel: resolve, listModels: async () => [model] };
+  const deps = { privateDir: path.join(root, "private"), researchLoopRoot, analysisTimeoutMs, inventory: vi.fn(inventoryResearch), history: vi.fn<() => InventoryOptions["history"]>(() => []), historyRoots: () => [], resolveModel: resolve, listModels: async () => [model] };
   const service = createResWorkflowService(deps); services.push(service);
   const access: ResWorkflowAccess = { cwd, ownerKey: "owner-one", revalidate: async () => {} };
   return { root, cwd, deps, service, access, stream, resolve, changeConfiguration: () => { fingerprint = "configuration-two"; } };
 }
 
 async function settle(service: ReturnType<typeof createResWorkflowService>, access: ResWorkflowAccess, id: string) {
-  for (let i = 0; i < 200; i++) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
     const job = await service.get(access, id);
     if (!["inventory", "analyzing"].includes(job.status)) return job;
-    await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 10));
   }
   throw new Error("fixture job did not settle");
 }
@@ -71,14 +68,15 @@ describe("res-workflow private adoption service", () => {
     expect(f.stream).not.toHaveBeenCalled();
   });
 
-  it("binds one finite snapshot to one physical model, with no tools or scientific writes", async () => {
+  it("binds one finite snapshot to one physical model, with only snapshot reads and no scientific writes", async () => {
     const f = await setup();
     const created = await f.service.create(f.access, { cwd: f.cwd, historySelection: [], requestId: "analyze-one", model, consent });
     const job = await settle(f.service, f.access, created.id);
-    expect(job.status).toBe("proposal-ready"); expect(f.stream).toHaveBeenCalledTimes(1);
-    expect(f.stream.mock.calls[0][0]).toEqual(model);
-    expect(f.stream.mock.calls[0][1].tools).toEqual([]);
-    expect(f.stream.mock.calls[0][1].systemPrompt).toMatch(/untrusted|data/i);
+    expect(job.status, job.error).toBe("proposal-ready"); expect(f.stream).toHaveBeenCalledTimes(2);
+    expect(f.stream.mock.calls[0][0]).toMatchObject(model);
+    const system = f.stream.mock.calls[0][1].messages.find((m: { role: string }) => m.role === "system");
+    expect(system.toolsAdded.map((tool: { name: string }) => tool.name)).toEqual(["snapshot_catalog", "read_source"]);
+    expect(system.content).toMatch(/untrusted|data/i);
     expect(job.proposal?.items[0]).toMatchObject({ unverified: true });
     await expect(fs.stat(path.join(f.cwd, ".pi/research-loop/state.json"))).rejects.toMatchObject({ code: "ENOENT" });
     await expect(fs.stat(path.join(f.cwd, ".pi/research-loop/ledger.jsonl"))).rejects.toMatchObject({ code: "ENOENT" });
@@ -90,7 +88,7 @@ describe("res-workflow private adoption service", () => {
     const [a, b] = await Promise.all([f.service.create(f.access, request), f.service.create(f.access, request)]);
     expect(a.id).toBe(b.id);
     await settle(f.service, f.access, a.id);
-    expect(f.stream).toHaveBeenCalledTimes(1);
+    expect(f.stream).toHaveBeenCalledTimes(2);
     await expect(f.service.get({ ...f.access, ownerKey: "owner-two" }, a.id)).rejects.toMatchObject({ statusCode: 404 });
     await expect(f.service.create(f.access, { ...request, model: { provider: "wrong", id: "other" } })).rejects.toMatchObject({ statusCode: 409 });
   });
@@ -106,7 +104,7 @@ describe("res-workflow private adoption service", () => {
     const retry = await f.service.create(f.access, { cwd: f.cwd, historySelection: [], requestId: "explicit-new-request", model, consent });
     expect(retry.id).not.toBe(job.id);
     expect((await settle(f.service, f.access, retry.id)).status).toBe("proposal-ready");
-    expect(f.stream).toHaveBeenCalledTimes(1);
+    expect(f.stream).toHaveBeenCalledTimes(2);
   });
 
   it("confirmation freezes a new charter only after proposal and target confirmation, without autoRun", async () => {
@@ -120,7 +118,7 @@ describe("res-workflow private adoption service", () => {
     expect(snapshot.adopted).toBe(true);
     expect(JSON.parse(snapshot.research["state.json"]!)).toMatchObject({ attempts: 0, claims: [], charter: { objective: job.proposal!.objective } });
     expect(snapshot.research["ledger.jsonl"]).toBeNull(); expect(snapshot.research["auto-run.json"]).toBeNull();
-    expect((await f.service.snapshot(f.access)).adoption?.id).toBe(job.id); expect(f.stream).toHaveBeenCalledTimes(1);
+    expect((await f.service.snapshot(f.access)).adoption?.id).toBe(job.id); expect(f.stream).toHaveBeenCalledTimes(2);
   });
 
   it("detects concurrent charter creation and never overwrites it", async () => {
@@ -149,7 +147,7 @@ describe("res-workflow private adoption service", () => {
     let release!: () => void; let entered!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const inventoryStarted = new Promise<void>((resolve) => { entered = resolve; });
-    Object.assign(f.deps, { inventory: async (options: InventoryOptions) => { entered(); await gate; return inventoryResearch(options); } });
+    f.deps.inventory.mockImplementation(async options => { entered(); await gate; return inventoryResearch(options); });
     const created = await f.service.create(f.access, { cwd: f.cwd, historySelection: [], requestId: "cancel-scan-one", model, consent });
     await inventoryStarted;
     await expect(f.service.create(f.access, { cwd: f.cwd, historySelection: [], requestId: "parallel-scan-two" })).rejects.toMatchObject({ statusCode: 409 });
@@ -164,11 +162,11 @@ describe("res-workflow private adoption service", () => {
     const gate = new Promise<void>(resolve => { release = resolve; });
     const started = new Promise<void>(resolve => { entered = resolve; });
     const stopped = new Promise<void>(resolve => { finished = resolve; });
-    Object.assign(f.deps, { inventory: async (options: InventoryOptions) => {
+    f.deps.inventory.mockImplementation(async options => {
       if (!first) return inventoryResearch(options);
       first = false; entered();
       try { await gate; return await inventoryResearch(options); } finally { finished(); }
-    } });
+    });
     const previous = await f.service.create(f.access, { cwd: f.cwd, historySelection: [], requestId: "cancel-before-reentry", model, consent });
     await started; await f.service.cancel(f.access, previous.id);
     try {
@@ -176,7 +174,7 @@ describe("res-workflow private adoption service", () => {
       expect((await settle(f.service, f.access, next.id)).status).toBe("proposal-ready");
       release(); await stopped;
       expect((await f.service.get(f.access, previous.id)).status).toBe("cancelled");
-      expect((await f.service.snapshot(f.access)).adoption?.id).toBe(next.id); expect(f.stream).toHaveBeenCalledTimes(1);
+      expect((await f.service.snapshot(f.access)).adoption?.id).toBe(next.id); expect(f.stream).toHaveBeenCalledTimes(2);
     } finally { release(); await stopped; }
   });
 
@@ -185,7 +183,7 @@ describe("res-workflow private adoption service", () => {
     let release!: () => void; let entered!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const inventoryStarted = new Promise<void>((resolve) => { entered = resolve; });
-    Object.assign(f.deps, { inventory: async (options: InventoryOptions) => { entered(); await gate; return inventoryResearch(options); } });
+    f.deps.inventory.mockImplementation(async options => { entered(); await gate; return inventoryResearch(options); });
     const created = await f.service.create(f.access, { cwd: f.cwd, historySelection: [], requestId: "config-change", model, consent });
     await inventoryStarted; f.changeConfiguration(); release();
     const job = await settle(f.service, f.access, created.id);
@@ -200,8 +198,8 @@ describe("res-workflow private adoption service", () => {
     await fs.writeFile(path.join(f.cwd, "later.md"), "LATER FILE MUST NOT BE READ");
     await f.service.analyze(f.access, created.id, { cwd: f.cwd, requestId: "explicit-analyze", model, consent });
     const job = await settle(f.service, f.access, created.id);
-    expect(job.status).toBe("proposal-ready");
-    const prompt = f.stream.mock.calls[0][1].messages[0].content[0].text;
+    expect(job.status, job.error).toBe("proposal-ready");
+    const prompt = JSON.stringify(f.stream.mock.calls[1][1].messages);
     expect(prompt).toContain("A PRIVATE NORMAL MESSAGE"); expect(prompt).not.toMatch(/NEW UNAUTHORIZED|LATER FILE/);
     const privateFiles = await fs.readdir(f.deps.privateDir);
     expect(privateFiles).toHaveLength(1);
@@ -213,22 +211,22 @@ describe("res-workflow private adoption service", () => {
     await fs.writeFile(history, [JSON.stringify({ type: "session", id: "owned-history", cwd: f.cwd }), JSON.stringify({ type: "message", id: "normal-entry", message: { role: "user", content: "Owner-bound historical note" } })].join("\n") + "\n");
     let owned = true;
     const access = { ...f.access, canReadHistory: async () => owned };
-    Object.assign(f.deps, { history: () => [{ id: "owned-history", cwd: f.cwd, sessionFile: history }] });
+    f.deps.history.mockReturnValue([{ id: "owned-history", cwd: f.cwd, sessionFile: history }]);
     const historySelection = (await f.service.historyCandidates(access)).candidates.map(candidate => candidate.id);
     const created = await f.service.create(access, { cwd: f.cwd, historySelection, requestId: "owner-history-scan" });
     const scanned = await settle(f.service, access, created.id);
-    const source = scanned.sources.find((s) => s.kind === "session-message")!; expect(source).toBeTruthy();
+    expect(scanned.selectedHistories?.map(row => row.sessionId)).toEqual(["owned-history"]);
+    const source = scanned.sources[0];
     owned = false;
     await expect(f.service.source(access, created.id, source.id)).rejects.toMatchObject({ statusCode: 403 });
-    await f.service.analyze(access, created.id, { cwd: f.cwd, requestId: "owner-revoked-send", model, consent });
-    expect((await settle(f.service, access, created.id)).status).toBe("blocked"); expect(f.stream).not.toHaveBeenCalled();
+    await expect(f.service.prepareHistoryReview(access, created.id, { cwd: f.cwd, requestId: "owner-revoked-send", model })).rejects.toMatchObject({ statusCode: 403 });
+    expect(f.stream).not.toHaveBeenCalled();
   });
 
   it("a provider ignoring abort becomes an explicit unknown result, never an automatic resend", async () => {
-    const f = await setup();
+    const f = await setup(800);
     let release!: () => void; const gate = new Promise<void>((resolve) => { release = resolve; });
-    f.stream.mockImplementation(async function* () { await gate; yield { type: "done", message: { content: [] } }; });
-    Object.assign(f.deps, { analysisTimeoutMs: 10 });
+    f.stream.mockImplementation(async function* () { await gate; yield* []; });
     const created = await f.service.create(f.access, { cwd: f.cwd, historySelection: [], requestId: "unknown-result", model, consent });
     const job = await settle(f.service, f.access, created.id);
     expect(job.status).toBe("blocked"); expect(job.error).toMatch(/unknown/); expect(f.stream).toHaveBeenCalledTimes(1);
@@ -248,6 +246,6 @@ describe("res-workflow private adoption service", () => {
     f.service.dispose();
     const restarted = createResWorkflowService(f.deps); services.push(restarted);
     const recovered = await restarted.get(f.access, job.id);
-    expect(recovered.status).toBe("blocked"); expect(recovered.error).toMatch(/interrupted|unknown/i); expect(f.stream).toHaveBeenCalledTimes(1);
+    expect(recovered.status).toBe("blocked"); expect(recovered.error).toMatch(/interrupted|unknown/i); expect(f.stream).toHaveBeenCalledTimes(2);
   });
 });

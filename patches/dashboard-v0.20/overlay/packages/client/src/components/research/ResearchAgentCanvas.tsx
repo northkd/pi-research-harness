@@ -1,24 +1,27 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Icon } from "@mdi/react";
-import { mdiAccountGroup, mdiArrowExpandAll, mdiChevronDown, mdiChevronRight, mdiFitToPageOutline, mdiForumOutline, mdiMagnifyMinusOutline, mdiMagnifyPlusOutline, mdiOpenInNew } from "@mdi/js";
+import { mdiAccountGroup, mdiChevronDown, mdiChevronRight, mdiFitToPageOutline, mdiForumOutline, mdiMagnifyMinusOutline, mdiMagnifyPlusOutline, mdiOpenInNew } from "@mdi/js";
 import { useSpeedStats } from "@blackbelt-technology/pi-dashboard-speed-plugin";
+import type { ResearchBlackboardSnapshot, ResearchRouterState } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import type { ResearchWorkbenchRelation } from "@blackbelt-technology/pi-dashboard-shared/research-workbench.js";
 import type { ConfiguredRole, ResearchExecution, ResearchExecutionOriginKind } from "./research-projection.js";
-import { MIN_CANVAS_SCALE, fitGraph, resolveSessionParents, zoomGraphAt, type CanvasNode, type CanvasView } from "./research-agent-canvas-layout.js";
+import { canvasBounds, fitGraph, fitGraphBounds, layoutStagedTopology, MIN_CANVAS_SCALE, resolveSessionParents, zoomGraphAt, type CanvasNode, type CanvasView } from "./research-agent-canvas-layout.js";
 import {
   buildTopologyGraph,
-  layoutTopologyTree,
-  normalizeWorkState,
   planTaskStatusMeta,
   summarizePlansForScope,
+  topologyStatusLabel,
   triStateLabel,
   type PlanTaskProgressSummary,
-  type PlanTaskStatusTone,
+  type PositionedTopologyNode,
+  type TopologyCommunicationEdge,
   type TopologyItem,
+  type TopologyStep,
 } from "./research-plan-topology.js";
 import { ResearchMainPlanProgress } from "./ResearchPlanProgressBar.js";
-import { ResearchCommunicationFeed } from "./ResearchCommunicationFeed.js";
-import { buildPlanLabelLookups, cleanTaskHeadline, readableLabel, resolveAgentLabel } from "./research-agent-labels.js";
+import { cleanCommunicationSummary, ResearchCommunicationFeed, routerChannelLabel, routerRouteLabel, shortResearchModel } from "./ResearchCommunicationFeed.js";
+import { DispatchBird, MAX_DISPATCH_TARGETS, ResearchDispatchSky, researchDispatchPath, researchWirePath, useResearchDispatchWave } from "./research-canvas-dispatch.js";
+import { buildPlanLabelLookups, cleanTaskHeadline, modelTierLabel, readableLabel, resolveAgentLabel } from "./research-agent-labels.js";
 import type { CollaborationCommunicationItem, CollaborationPlan } from "./use-research-collaboration.js";
 
 export interface CanvasRoleGroup {
@@ -50,10 +53,14 @@ interface Props {
   clusters: CanvasSessionCluster[];
   plans?: CollaborationPlan[];
   communications?: CollaborationCommunicationItem[];
+  routerState?: ResearchRouterState | null;
+  blackboard?: ResearchBlackboardSnapshot | null;
+  onOpenEvidence?: (path: string) => void;
   sessionTitles?: Record<string, string>;
   sessionRoles?: Record<string, string>;
   sessionTaskLabels?: Record<string, string>;
   sessionTaskIds?: Record<string, string>;
+  cwd?: string;
   mainSessionId?: string | null;
   showPlanGate?: boolean;
   highlightedPlanId?: string | null;
@@ -77,7 +84,7 @@ interface Props {
 
 const originGlyph = (origin?: ResearchExecutionOriginKind) =>
   origin === "lead-agent-created" ? "Agent 派生" : origin === "workflow-created" ? "工作流创建"
-    : origin === "user-created" ? "用户创建" : "来源未记录";
+    : origin === "user-created" ? "用户创建" : null;
 
 const nodeStyle = (node: CanvasNode) => ({ position: "absolute" as const, left: node.x, top: node.y, width: node.width, height: node.height });
 const smoothStepPath = (fromX: number, fromY: number, toX: number, toY: number, radius = 10) => {
@@ -101,16 +108,7 @@ const smoothStepPath = (fromX: number, fromY: number, toX: number, toY: number, 
 const verticalBranch = (parent: CanvasNode, child: CanvasNode) =>
   `M ${parent.x} ${parent.y + parent.height / 2} H 12 V ${child.y + child.height / 2} H ${child.x}`;
 const isLive = (status: string) => ["streaming", "started", "running"].includes(status);
-const ENDED_STATUSES = new Set(["ended", "completed", "complete", "stopped", "cancelled"]);
-
-function statusPriority(status: string, liveNode: boolean): number {
-  if (liveNode || isLive(status)) return 0;
-  if (["queued", "pending", "waiting"].includes(status)) return 1;
-  if (["idle", "active", "registered"].includes(status)) return 2;
-  if (["failed", "blocked", "paused"].includes(status)) return 3;
-  if (ENDED_STATUSES.has(status)) return 4;
-  return 2;
-}
+const ENDED_STATUSES = new Set(["done", "failed", "cancelled"]);
 
 function canvasStatusLabel(
   status: string,
@@ -119,63 +117,28 @@ function canvasStatusLabel(
   fallback: (value: string) => string,
 ): string {
   if (staleObservation) return "观测已过期";
-  if (liveNode) return "Running";
+  if (liveNode) return "正在工作";
   switch (status) {
-    case "ended": return "Ended";
+    case "ended": return "已结束";
     case "queued":
-    case "pending": return "Queued";
+    case "pending": return "排队中";
     case "running":
     case "streaming":
-    case "started": return "Running";
-    case "idle": return "Idle";
+    case "started": return "正在工作";
+    case "idle": return "待命";
     case "completed":
-    case "complete": return "Completed";
-    case "failed": return "Failed";
-    case "blocked": return "Blocked";
-    case "paused": return "Paused";
-    case "stopped":
-    case "cancelled": return "Stopped";
-    case "stopping": return "Stopping";
-    case "waiting": return "Waiting";
-    case "active": return "Active";
-    case "registered": return "Registered";
-    case "unknown": return "Unknown";
+    case "complete": return "已完成";
+    case "failed": return "失败";
+    case "blocked": return "受阻";
+    case "paused": return "已暂停";
+    case "stopped": return "已停止";
+    case "cancelled": return "已取消";
+    case "stopping": return "正在停止";
+    case "waiting": return "等待返回";
+    case "active": return "活跃";
+    case "registered": return "已登记";
+    case "unknown": return "未观测";
     default: return fallback(status);
-  }
-}
-
-function canvasStatusTone(status: string, liveNode: boolean, isCaptain: boolean): { dot: string; text: string } {
-  if (liveNode || isLive(status)) {
-    return { dot: "bg-emerald-500", text: "font-semibold text-emerald-600 dark:text-emerald-400" };
-  }
-  if (["queued", "pending", "waiting", "paused"].includes(status)) {
-    return { dot: "bg-[var(--accent-orange)]", text: "font-semibold text-[var(--accent-orange)]" };
-  }
-  if (["failed", "blocked"].includes(status)) {
-    return { dot: "bg-[var(--accent-red)]", text: "font-medium text-[var(--accent-red)]" };
-  }
-  if (ENDED_STATUSES.has(status)) {
-    return { dot: "bg-[var(--text-tertiary)] opacity-60", text: "text-[var(--text-tertiary)]" };
-  }
-  return {
-    dot: isCaptain ? "bg-[var(--accent-orange)]" : "bg-[var(--accent-blue)]",
-    text: "text-[var(--text-secondary)]",
-  };
-}
-
-function planTaskBadgeClass(tone: PlanTaskStatusTone): string {
-  switch (tone) {
-    case "completed":
-      return "border-emerald-500/30 bg-emerald-500/10 text-[var(--accent-green)]";
-    case "cancelled":
-      return "border-[var(--border-primary)] bg-[var(--bg-tertiary)] text-[var(--text-tertiary)]";
-    case "blocked":
-    case "failed":
-      return "border-red-500/35 bg-red-500/15 text-[var(--accent-red)] font-semibold";
-    case "queued":
-      return "border-amber-500/35 bg-amber-500/10 text-[var(--accent-orange)] font-medium";
-    case "in_progress":
-      return "border-sky-500/30 bg-sky-500/10 text-[var(--accent-blue)] font-medium";
   }
 }
 
@@ -184,13 +147,6 @@ function formatCompactTokens(tokens?: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
   if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
   return String(tokens);
-}
-
-function shortModelName(model?: string): string | null {
-  if (!model) return null;
-  const slash = model.lastIndexOf("/");
-  const base = slash >= 0 ? model.slice(slash + 1) : model;
-  return base.replace(/\[\d+m\]/gi, "").trim() || base;
 }
 
 function SessionFleetStats({ sessionId, status, visible }: { sessionId?: string; status: string; visible: boolean }) {
@@ -245,29 +201,101 @@ const TREE_WAIT_TEXT: Record<string, string> = {
   "research-collaboration-multi-capacity": "Multi-Agent 槽位排队",
 };
 
-function orthogonalDownPath(parent: CanvasNode, child: CanvasNode): string {
-  const fromX = parent.x + parent.width / 2;
-  const fromY = parent.y + parent.height;
-  const toX = child.x + child.width / 2;
-  const toY = child.y - 3;
-  const midY = Math.round(fromY + Math.max(8, (toY - fromY) * 0.5));
-  if (Math.abs(fromX - toX) < 2) return `M ${fromX} ${fromY} V ${toY}`;
-  return `M ${fromX} ${fromY} V ${midY} H ${toX} V ${toY}`;
+const EMPTY_COMMUNICATIONS: CollaborationCommunicationItem[] = [];
+const EMPTY_RELATIONS: ResearchWorkbenchRelation[] = [];
+const OVERVIEW_SCALE = 0.62;
+const MACRO_SCALE = 0.36;
+
+function ResearchStepFlow({ steps, selected, onSelect }: {
+  steps: TopologyStep[];
+  selected: number | null;
+  onSelect: (index: number) => void;
+}) {
+  if (!steps.length) return null;
+  return <nav className="research-step-flow" aria-label="步骤总览">
+    {steps.map(step => {
+      const roles = new Map<string, string[]>();
+      for (const { role, rawRole } of step.agents) {
+        if (role === step.label) continue;
+        const ids = roles.get(role) ?? [];
+        ids.push(rawRole);
+        roles.set(role, ids);
+      }
+      const roleChips = [...roles].sort((a, b) => b[1].length - a[1].length).map(([role, ids]) => {
+        const label = ids.length > 1 ? `${role} ×${ids.length}` : role;
+        const rawIds = [...new Set(ids)].filter(id => id !== role);
+        return { label, title: [label, ...rawIds].join(" · ") };
+      });
+      const counters = [
+        { status: "active", icon: "●", count: step.activeCount },
+        { status: "queued", icon: "◷", count: step.queuedCount },
+        { status: "done", icon: "✓", count: step.doneCount },
+        { status: "failed", icon: "!", count: step.failedCount },
+      ] as const;
+      const counts = counters.filter(counter => counter.count > 0);
+      const description = [...counts.map(({ status, count }) => `${topologyStatusLabel[status]} ${count}`), ...roleChips.map(chip => chip.label)].join(" · ");
+      return <button type="button" key={step.index} aria-label={step.label} aria-description={description || undefined}
+        aria-pressed={selected === step.index} onClick={() => onSelect(step.index)} className="research-step">
+        <strong>{step.label}</strong>
+        {counts.length > 0 && <span className="research-step-counts">
+          {counts.map(({ status, icon, count }) => <span key={status} data-status={status} title={`${topologyStatusLabel[status]} ${count}`}>{icon}{count}</span>)}
+        </span>}
+        {roleChips.length > 0 && <span className="research-step-agents">
+          {roleChips.slice(0, 3).map(chip => <span key={chip.label} className="research-step-agent" title={chip.title}>{chip.label}</span>)}
+          {roleChips.length > 3 && <span className="research-step-overflow" title={roleChips.slice(3).map(chip => chip.title).join(" · ")}>+{roleChips.length - 3}</span>}
+        </span>}
+      </button>;
+    })}
+  </nav>;
+}
+
+function ResearchCommunicationArc({ edge, from, to, selected, onSelect }: {
+  edge: TopologyCommunicationEdge; from: PositionedTopologyNode; to: PositionedTopologyNode; selected: boolean; onSelect: () => void;
+}) {
+  const useRight = Math.abs(from.x - to.x) < Math.min(from.width, to.width) / 2;
+  const [left, right] = from.x <= to.x ? [from, to] : [to, from];
+  const x1 = left.x + left.width, x2 = useRight ? right.x + right.width : right.x;
+  const overCards = !useRight && x2 - x1 < 88 && Math.abs(left.y - right.y) < 12;
+  const y1 = left.y + (overCards ? 12 : left.height / 2);
+  const y2 = right.y + (overCards ? 12 : right.height / 2);
+  const bend = useRight ? 58 : Math.max(18, (x2 - x1) * 0.4);
+  const lift = useRight ? 0 : overCards ? 32 : Math.min(78, 38 + Math.abs(x2 - x1) * 0.08);
+  const c1 = x1 + bend, c2 = x2 + (useRight ? bend : -bend);
+  const x = (x1 + x2 + 3 * (c1 + c2)) / 8;
+  const y = (y1 + y2) / 2 - lift * 0.75;
+  const path = `M ${x1} ${y1} C ${c1} ${y1 - lift}, ${c2} ${y2 - lift}, ${x2} ${y2}`;
+  const width = edge.crossPlan ? 69 : 49;
+  return <g role="button" tabIndex={0} aria-pressed={selected}
+    aria-label={`${edge.crossPlan ? "跨计划" : "同伴通信"} ${edge.count} 条 · ${from.item.agent.label} ↔ ${to.item.agent.label}`}
+    className="research-comm-arc" data-cross-plan={edge.crossPlan} onClick={onSelect}
+    onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(); } }}>
+    <title>{cleanCommunicationSummary(readableLabel(edge.latestSummary))}</title>
+    <path d={path} className="research-comm-arc-line" />
+    <path d={path} className="research-comm-arc-hit" />
+    <g transform={`translate(${x} ${y})`}>
+      <rect x={-width / 2} y={-12} width={width} height={24} rx={12} />
+      <text textAnchor="middle" dominantBaseline="central">{edge.crossPlan ? "跨计划" : "💬"} {edge.count}</text>
+    </g>
+  </g>;
 }
 
 export function ResearchAgentCanvas({
   clusters: inputClusters,
   plans,
-  communications = [],
+  communications = EMPTY_COMMUNICATIONS,
+  routerState,
+  blackboard,
+  onOpenEvidence,
   sessionTitles,
   sessionRoles: suppliedSessionRoles,
   sessionTaskLabels: suppliedSessionTaskLabels,
   sessionTaskIds: suppliedSessionTaskIds,
+  cwd,
   mainSessionId,
   showPlanGate = false,
   highlightedPlanId = null,
   stale,
-  relations = [],
+  relations = EMPTY_RELATIONS,
   onAgent,
   statusLabel,
   roleLabel,
@@ -282,6 +310,7 @@ export function ResearchAgentCanvas({
   onCollapse,
 }: Props) {
   const viewportRef = useRef<HTMLDivElement>(null);
+  const worldRef = useRef<HTMLDivElement>(null);
   const roleButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const sessionButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const canvasId = useId().replaceAll(":", "");
@@ -295,14 +324,19 @@ export function ResearchAgentCanvas({
   const [query, setQuery] = useState("");
   const [hideEnded, setHideEnded] = useState(false);
   const [commOpenOverride, setCommOpenOverride] = useState<boolean | null>(null);
+  const [showCommEdges, setShowCommEdges] = useState(true);
+  const [showMinimap, setShowMinimap] = useState(false);
+  const [hubFocus, setHubFocus] = useState<{ key: number; tab: "communications" | "router" }>();
+  const [activeCommEdgeId, setActiveCommEdgeId] = useState<string | null>(null);
+  const [selectedStep, setSelectedStep] = useState<number | null>(null);
+  const [focusTarget, setFocusTarget] = useState<{ step?: number; nodeIds: string[] } | null>(null);
   const [highlightedCommSessions, setHighlightedCommSessions] = useState<Set<string>>(() => new Set());
   const [size, setSize] = useState({ width: 800, height: 520 });
   const [view, setView] = useState<CanvasView>({ x: 0, y: 0, scale: 1 });
   const hasInitializedView = useRef(false);
 
-  // Default behavior: auto-expand the live communication sidebar when this tenure
-  // has communications, stay collapsed when empty; manual clicks always win.
-  const commOpen = commOpenOverride ?? communications.length > 0;
+  const blackboardCount = blackboard?.counts?.total ?? blackboard?.entries?.length ?? 0;
+  const commOpen = commOpenOverride ?? (communications.length > 0 || blackboardCount > 0);
   const unresolvedCommRequests = useMemo(
     () => communications.filter(item => item.kind === "request" && !item.resolved && !item.peerSettled).length,
     [communications],
@@ -354,10 +388,6 @@ export function ResearchAgentCanvas({
     }),
   })), [inputClusters, labelLookups]);
 
-  const endedCount = useMemo(
-    () => clusters.filter(cluster => !cluster.isCaptain && ENDED_STATUSES.has(cluster.sessionExec.status)).length,
-    [clusters],
-  );
   const filteredClusters = useMemo(() => {
     const term = query.trim().toLocaleLowerCase();
     return term
@@ -393,22 +423,10 @@ export function ResearchAgentCanvas({
     );
   }, [plans, filteredClusters, query]);
 
-  const hideEndedActive = hideEnded && endedCount > 0 && endedCount < clusters.length;
-  const orderedClusters = useMemo(() => {
-    const base = hideEndedActive
-      ? filteredClusters.filter(cluster => cluster.isCaptain || !ENDED_STATUSES.has(cluster.sessionExec.status))
-      : filteredClusters;
-    const originalIndex = new Map(base.map((cluster, index) => [cluster.sessionExec.id, index]));
-    return [...base].sort((a, b) => {
-      if (a.isCaptain !== b.isCaptain) return a.isCaptain ? -1 : 1;
-      const aLive = !(stale && a.sessionExec.source === "observation") && isLive(a.sessionExec.status);
-      const bLive = !(stale && b.sessionExec.source === "observation") && isLive(b.sessionExec.status);
-      const priorityDiff = statusPriority(a.sessionExec.status, aLive) - statusPriority(b.sessionExec.status, bLive);
-      return priorityDiff !== 0
-        ? priorityDiff
-        : originalIndex.get(a.sessionExec.id)! - originalIndex.get(b.sessionExec.id)!;
-    });
-  }, [filteredClusters, hideEndedActive, stale]);
+  const orderedClusters = useMemo(
+    () => [...filteredClusters].sort((a, b) => Number(b.isCaptain) - Number(a.isCaptain)),
+    [filteredClusters],
+  );
 
   const sessionParents = useMemo(() => {
     const conflicts = new Set(clusters.filter(cluster => cluster.creatorLabel === "父关系冲突").map(cluster => cluster.sessionExec.id));
@@ -431,8 +449,6 @@ export function ResearchAgentCanvas({
     return counts;
   }, [sessionParents]);
   const clusterById = useMemo(() => new Map(clusters.map(cluster => [cluster.sessionExec.id, cluster])), [clusters]);
-  const totalSubagents = useMemo(() => clusters.reduce((sum, cluster) => sum + cluster.childSubs.length, 0), [clusters]);
-
   const captainPlanSummary = useMemo(
     () =>
       plans !== undefined && (plans.length > 0 || showPlanGate)
@@ -443,43 +459,127 @@ export function ResearchAgentCanvas({
     [plans, filteredPlans, showPlanGate, mainSessionId, clusters],
   );
 
-  // World-space width the viewport can show at the current zoom. Zooming out
-  // widens it so large fan-outs pack more siblings per row cleanly.
-  const worldWidth = useMemo(() => {
-    const raw = size.width / Math.max(view.scale, MIN_CANVAS_SCALE);
-    return Math.max(size.width, Math.round(raw / 80) * 80);
-  }, [size.width, view.scale]);
-
-  const { items, dependencyEdges } = useMemo(
+  const projectFolder = cwd?.split(/[\\/]/).filter(Boolean).at(-1);
+  const { items, dependencyEdges, routerInfo, commEdges, steps } = useMemo(
     () =>
       buildTopologyGraph({
         clusters: orderedClusters,
         relations,
         plans: filteredPlans,
+        routerState,
+        communications,
         mainSessionId,
+        stale,
         showPlanGate: showPlanGate && !query.trim(),
+        projectFolder,
+        roleLabel,
         collapsedPlanIds,
         expandedSessionIds,
         expandedRoleKeys,
       }),
-    [orderedClusters, relations, filteredPlans, mainSessionId, showPlanGate, query, collapsedPlanIds, expandedSessionIds, expandedRoleKeys],
+    [orderedClusters, relations, filteredPlans, routerState, communications, mainSessionId, stale, showPlanGate, query, projectFolder, roleLabel, collapsedPlanIds, expandedSessionIds, expandedRoleKeys],
   );
 
-  const scene = useMemo(
-    () => layoutTopologyTree(items, dependencyEdges, size.width, worldWidth),
-    [items, dependencyEdges, size.width, worldWidth],
-  );
+  const endedNodeIds = useMemo(() => new Set(items.filter(item => item.stepIndex !== null && item.stepIndex !== 0
+    && ENDED_STATUSES.has(item.agent.status)).map(item => item.id)), [items]);
+  const scene = useMemo(() => layoutStagedTopology(
+    hideEnded ? items.filter(item => !endedNodeIds.has(item.id)) : items,
+    dependencyEdges,
+  ), [items, dependencyEdges, hideEnded, endedNodeIds]);
+  const fitView = useMemo(() => fitGraph(scene, size), [scene, size]);
+  const minZoom = Math.min(fitView.scale, MIN_CANVAS_SCALE);
   const sceneById = useMemo(() => new Map(scene.nodes.map(node => [node.id, node])), [scene.nodes]);
+  const laneCounts = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const { item } of scene.nodes) {
+      if (item.stepIndex !== null) counts.set(item.stepIndex, (counts.get(item.stepIndex) ?? 0) + 1);
+    }
+    return counts;
+  }, [scene.nodes]);
+  const itemsById = useMemo(() => new Map(items.map(item => [item.id, item])), [items]);
+  const hubNode = sceneById.get("router-hub");
+  const mainNode = hubNode?.parentId ? sceneById.get(hubNode.parentId) : undefined;
+  const passiveDispatchTargets = useMemo(() => (routerInfo?.targets ?? [])
+    .filter(target => (target.status === "active" || target.status === "queued") && sceneById.has(target.id))
+    .slice(0, MAX_DISPATCH_TARGETS), [routerInfo, sceneById]);
+  const { wave, replay } = useResearchDispatchWave(routerInfo, visible);
+  const routerChannel = wave?.decision?.providerChannel ?? routerInfo?.providerChannel;
+  const routerSelected = commOpen && hubFocus?.tab === "router";
+  const routerChipLabel = routerChannel ? routerChannelLabel(routerChannel) : "待命";
+  const activeNodeIds = steps.flatMap(step => step.agents.filter(agent => agent.status === "active").map(agent => agent.id));
+  const lod = view.scale < MACRO_SCALE ? "macro" : view.scale < OVERVIEW_SCALE ? "overview" : "detail";
+  const focusedEdge = commEdges.find(edge => edge.id === activeCommEdgeId);
+  const commCountById = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const edge of commEdges) {
+      for (const id of [edge.fromNodeId, edge.toNodeId]) counts.set(id, (counts.get(id) ?? 0) + edge.count);
+    }
+    return counts;
+  }, [commEdges]);
 
-  const sceneKey = JSON.stringify([
-    hideEndedActive,
-    orderedClusters.map(c => c.sessionExec.id),
-    filteredPlans.map(p => `${p.id}:${p.tasks.map(t => `${t.id}:${t.status}`).join(",")}`),
-    [...collapsedPlanIds],
-    [...expandedSessionIds],
-    [...expandedRoleKeys],
-    worldWidth,
-  ]);
+  const openHubTab = (tab: "communications" | "router") => {
+    setCommOpenOverride(true);
+    setHubFocus(previous => ({ key: (previous?.key ?? 0) + 1, tab }));
+  };
+
+  const openCommunicationEdge = (edge: TopologyCommunicationEdge) => {
+    setActiveCommEdgeId(edge.id);
+    openHubTab("communications");
+  };
+
+  const revealItems = (ids: readonly string[]) => {
+    const planIds = new Set(collapsedPlanIds);
+    const sessionIds = new Set(expandedSessionIds);
+    const seen = new Set<string>();
+    for (const id of ids) {
+      let item = itemsById.get(id);
+      while (item && !seen.has(item.id)) {
+        seen.add(item.id);
+        if (item.kind === "subagent-role") sessionIds.add(item.sessionId);
+        if (item.kind === "plan" && item.id !== id) planIds.delete(item.rawPlan.id);
+        item = item.parentId ? itemsById.get(item.parentId) : undefined;
+      }
+    }
+    if (planIds.size !== collapsedPlanIds.size) setCollapsedPlanIds(planIds);
+    if (sessionIds.size !== expandedSessionIds.size) setExpandedSessionIds(sessionIds);
+  };
+
+  const focusStep = (index: number) => {
+    const ids = steps.find(step => step.index === index)?.agents.map(agent => agent.id) ?? [];
+    revealItems(ids);
+    setSelectedStep(index);
+    setFocusTarget({ step: index, nodeIds: ids });
+  };
+
+  const focusActive = () => {
+    revealItems(activeNodeIds);
+    setSelectedStep(null);
+    setFocusTarget({ nodeIds: activeNodeIds });
+  };
+
+  const replayDispatch = (decisionId?: string) => {
+    const targets = replay(decisionId);
+    revealItems(targets);
+    if (targets.some(id => endedNodeIds.has(id))) setHideEnded(false);
+    setSelectedStep(null);
+    setFocusTarget({ nodeIds: [mainNode?.id ?? "", "router-hub", ...targets] });
+  };
+
+  useLayoutEffect(() => {
+    if (wave?.outboundIds.length) revealItems(wave.outboundIds);
+  }, [wave]);
+
+  useLayoutEffect(() => {
+    if (!focusTarget) return;
+    const bounds = focusTarget.step === undefined
+      ? canvasBounds(focusTarget.nodeIds.flatMap(id => sceneById.get(id) ?? []))
+      : scene.stepBounds.get(focusTarget.step);
+    if (bounds) setView(fitGraphBounds(bounds, {
+      width: viewportRef.current?.clientWidth || size.width,
+      height: viewportRef.current?.clientHeight || size.height,
+    }));
+    setFocusTarget(null);
+  }, [focusTarget, scene.stepBounds, sceneById, size]);
 
   const togglePlan = (planId: string) => {
     setCollapsedPlanIds(prev => {
@@ -521,6 +621,8 @@ export function ResearchAgentCanvas({
     else if (firstSession) sessionButtonRefs.current.get(firstSession)?.focus({ preventScroll: true });
     setExpandedRoleKeys(new Set());
     setExpandedSessionIds(new Set());
+    setExpandedTaskIds(new Set());
+    setCollapsedPlanIds(new Set(filteredPlans.map(plan => plan.id)));
   };
 
   const revealNode = (node: CanvasNode) =>
@@ -533,6 +635,13 @@ export function ResearchAgentCanvas({
       const dy = top < 16 ? 16 - top : bottom > size.height - 16 ? size.height - 16 - bottom : 0;
       return dx || dy ? { ...previous, x: previous.x + dx, y: previous.y + dy } : previous;
     });
+
+  const openRouter = () => {
+    setActiveCommEdgeId(null);
+    setSelectedStep(null);
+    setFocusTarget({ nodeIds: ["router-hub"] });
+    openHubTab("router");
+  };
 
   useEffect(() => {
     if (!highlightedPlanId) return;
@@ -579,17 +688,10 @@ export function ResearchAgentCanvas({
   }, [visible]);
 
   useLayoutEffect(() => {
-    const isInitial = !hasInitializedView.current;
+    if (hasInitializedView.current || scene.nodes.length === 0) return;
     hasInitializedView.current = true;
-    setView(previous => {
-      const scale = isInitial ? 1 : previous.scale;
-      const scaledW = scene.width * scale;
-      const x = scaledW <= size.width - 32 ? Math.round((size.width - scaledW) / 2) : 16;
-      return { scale, x, y: 12 };
-    });
-    // sceneKey tracks geometry & expansion state cleanly without overriding user zoom.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sceneKey, size.width, size.height]);
+    setView({ scale: 1, x: Math.max(12, Math.round((size.width - scene.width) / 2)), y: 12 });
+  }, [scene.width, scene.nodes.length, size.width]);
 
   useEffect(() => {
     const element = viewportRef.current;
@@ -599,15 +701,22 @@ export function ResearchAgentCanvas({
       event.preventDefault();
       const bounds = element.getBoundingClientRect();
       const point = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
-      setView(previous => zoomGraphAt(previous, point, Math.exp(-event.deltaY * 0.0015)));
+      setView(previous => zoomGraphAt(previous, point, Math.exp(-event.deltaY * 0.0015), minZoom));
     };
     element.addEventListener("wheel", wheel, { passive: false });
     return () => element.removeEventListener("wheel", wheel);
-  }, []);
+  }, [minZoom]);
 
-  const zoom = (factor: number) => setView(previous => zoomGraphAt(previous, { x: size.width / 2, y: size.height / 2 }, factor));
-  const fit = () => setView(fitGraph(scene, size));
-  const fitContent = () => setView(fitGraph(scene, size));
+  const zoom = (factor: number) => setView(previous => {
+    const center = { x: size.width / 2, y: size.height / 2 };
+    const next = zoomGraphAt(previous, center, factor, minZoom);
+    if (next.scale !== minZoom || next === previous || factor >= 1) return next;
+    return { scale: minZoom, x: center.x - scene.width * minZoom / 2, y: center.y - scene.height * minZoom / 2 };
+  });
+  const fit = () => {
+    setSelectedStep(null);
+    setView(fitView);
+  };
 
   const onCanvasKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") {
@@ -657,7 +766,7 @@ export function ResearchAgentCanvas({
   };
 
   const beginDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || (event.target as Element).closest("button, details")) return;
+    if (event.button !== 0 || (event.target as Element).closest("button, details, [role='button']")) return;
     dragRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, startX: view.x, startY: view.y };
     event.currentTarget.setPointerCapture?.(event.pointerId);
     setDragging(true);
@@ -675,8 +784,22 @@ export function ResearchAgentCanvas({
     }
   };
 
-  const renderSessionCard = (node: CanvasNode, cluster: CanvasSessionCluster, planTaskSummary?: PlanTaskProgressSummary) => {
+  const renderNodeMeta = (node: PositionedTopologyNode, model?: string) => {
+    const { stepLabel, stageLabel, agent } = node.item;
+    const count = commCountById.get(node.id);
+    const tier = agent.modelTier && modelTierLabel[agent.modelTier];
+    return <span className="research-node-pills">
+      <span className="research-node-step" title={stageLabel}>{stepLabel}</span>
+      {(tier || model) && <span className="research-node-model truncate" title={model}>
+        {tier}{tier && model && " · "}{model && <span>{shortResearchModel(model)}</span>}
+      </span>}
+      {!!count && <span className="research-node-comm" aria-label={`${count} 条同伴通信`}>💬 {count}</span>}
+    </span>;
+  };
+
+  const renderSessionCard = (node: PositionedTopologyNode, cluster: CanvasSessionCluster, planTaskSummary?: PlanTaskProgressSummary) => {
     const row = cluster.sessionExec;
+    const { label: title, role, rawRole } = node.item.agent;
     const liveNode = !(stale && row.source === "observation") && isLive(row.status);
     const taskMeta = planTaskSummary ? planTaskStatusMeta(planTaskSummary.rawStatus, planTaskSummary.error) : null;
     const isTaskIncompleteEnded = taskMeta?.tone === "blocked" || taskMeta?.tone === "failed";
@@ -713,39 +836,31 @@ export function ResearchAgentCanvas({
     }
     const delegatedCount = delegatedCounts.get(row.id) ?? 0;
     const liveSubCount = cluster.childSubs.filter(sub => !(stale && sub.source === "observation") && isLive(sub.status)).length;
-    const shortModel = shortModelName(row.observedModel);
+    const model = row.observedModel ?? row.requestedModel ?? planTaskSummary?.requestedModel;
+    const objective = readableLabel(planTaskSummary?.task || cluster.workflowDuty || row.prompt);
+    const progress = readableLabel(planTaskSummary?.summary || row.summary || row.recentOutput?.at(-1) || row.output);
+    const description = (isTaskIncompleteEnded && readableLabel(taskReason)) || objective;
     const staleObservation = stale && row.source === "observation";
     const statusText = canvasStatusLabel(row.status, liveNode, staleObservation, statusLabel);
-    const tone = canvasStatusTone(row.status, liveNode, cluster.isCaptain);
     const showUnlinkedCreator = parentConflict || (isAgentCreated && !parentCluster);
     const isExpanded = expandedSessionIds.has(row.id);
-
-    const borderClass = taskMeta?.tone === "cancelled"
-      ? "border-l-[var(--border-primary)]"
-      : liveNode
-      ? "border-l-[var(--accent-green)]"
-      : isTaskIncompleteEnded || ["failed", "blocked"].includes(row.status)
-      ? "border-l-[var(--accent-red)]"
-      : taskMeta?.tone === "queued" || ["queued", "pending"].includes(row.status)
-      ? "border-l-[var(--accent-orange)]"
-      : cluster.isCaptain
-      ? "border-l-[var(--accent-orange)]"
-      : "border-l-[var(--accent-blue)]";
+    const originLabel = originGlyph(origin);
+    const childCount = cluster.childSubs.length;
+    const dependencies = planTaskSummary?.dependsOn?.length ?? 0;
 
     const isCommHighlighted =
       (row.sessionId && highlightedCommSessions.has(row.sessionId)) || highlightedCommSessions.has(row.id);
 
     return (
-      <div key={node.id} style={nodeStyle(node)} className="research-canvas-position research-fleet-node-wrap flex items-center">
+      <div key={node.id} style={nodeStyle(node)} data-topology-node={node.id} className="research-canvas-position research-fleet-node-wrap flex items-center">
         <div
           data-comm-highlighted={isCommHighlighted ? "true" : undefined}
-          className={`research-fleet-card research-fleet-card--session h-full w-full ${borderClass} ${
+          data-status={node.item.agent.status}
+          className={`research-fleet-card research-fleet-card--session h-full w-full ${
             isCommHighlighted
               ? "ring-2 ring-[var(--accent-primary)] shadow-md"
               : isExpanded
               ? "ring-1 ring-[var(--accent-primary)]/45"
-              : isTaskIncompleteEnded
-              ? "ring-1 ring-red-500/35"
               : ""
           }`}
         >
@@ -760,140 +875,49 @@ export function ResearchAgentCanvas({
             data-parent-id={parentExecId ?? cluster.planId ?? undefined}
             data-depth={sessionDepth}
             aria-expanded={isExpanded}
-            aria-label={`${isExpanded ? "收起" : "展开"} ${cluster.title} 下属节点`}
+            aria-label={`${isExpanded ? "收起" : "展开"} ${title} 下属节点`}
             onClick={() => toggleSession(row.id)}
             onFocus={() => revealNode(node)}
             className="research-fleet-card-body focus-ring"
           >
-            {/* Row 1: Dot + Readable Title + Single Primary Badge */}
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${isTaskIncompleteEnded ? "bg-[var(--accent-red)]" : tone.dot}`} />
-              <span className="min-w-0 flex-1 truncate text-[11.5px] font-semibold text-[var(--text-primary)]" title={cluster.title}>
-                {cluster.title}
+            <span className="research-node-header">
+              <span className="research-node-heading">
+                <span className="min-w-0 flex-1 truncate text-[13px] font-semibold" title={title === role ? rawRole : cluster.title}>{title}</span>
+                <span
+                  data-testid={taskMeta ? "canvas-session-plan-task-status" : undefined}
+                  data-task-status={planTaskSummary?.rawStatus}
+                  data-status={node.item.agent.status}
+                  title={taskReason}
+                  className="research-node-status"
+                >
+                  {taskMeta && !(liveNode && taskMeta.tone === "in_progress") ? taskMeta.label : statusText}
+                </span>
               </span>
-              {taskMeta && !liveNode ? (
-                <span
-                  data-testid="canvas-session-plan-task-status"
-                  data-task-status={planTaskSummary!.rawStatus}
-                  title={taskReason || planTaskSummary?.task}
-                  className={`shrink-0 rounded border px-1.5 py-0 text-[9px] leading-tight ${planTaskBadgeClass(taskMeta.tone)}`}
-                >
-                  {taskMeta.label}
-                </span>
-              ) : (
-                <span
-                  className={`shrink-0 rounded px-1.5 py-0 text-[9px] font-semibold leading-tight ${
-                    cluster.isCaptain
-                      ? "bg-amber-500/15 text-[var(--accent-orange)]"
-                      : "bg-sky-500/15 text-[var(--accent-blue)]"
-                  }`}
-                >
-                  {cluster.isCaptain ? (sessionDepth ? `主 Agent·L${sessionDepth}` : "主 Agent") : "Multi-Agent"}
-                </span>
-              )}
+              {renderNodeMeta(node, model)}
             </span>
 
-            {/* Row 2: Compact Meta Line (no redundant status clash) */}
-            <span className="flex min-w-0 items-center gap-1 text-[9.5px] text-[var(--text-secondary)]">
-              {(!taskMeta || liveNode) && (
-                <>
-                  <span className={`shrink-0 ${tone.text}`}>{statusText}</span>
-                  {(cluster.assignedRole || shortModel || !cluster.isCaptain) && <span aria-hidden="true" className="text-[var(--text-tertiary)]">·</span>}
-                </>
-              )}
-              {taskMeta && liveNode && (
-                <span
-                  data-testid="canvas-session-plan-task-status"
-                  data-task-status={planTaskSummary!.rawStatus}
-                  className={`shrink-0 rounded border px-1 py-0 text-[8.5px] ${planTaskBadgeClass(taskMeta.tone)}`}
-                >
-                  {taskMeta.shortLabel}
-                </span>
-              )}
-              {cluster.assignedRole ? (
-                <span
-                  className="max-w-[92px] shrink-0 truncate font-medium text-[var(--text-secondary)]"
-                  title={`角色：${roleLabel(cluster.assignedRole)}`}
-                >
-                  {roleLabel(cluster.assignedRole)}
-                </span>
-              ) : !cluster.isCaptain ? (
-                <span className="shrink-0 text-[var(--accent-blue)]">Multi-Agent</span>
-              ) : null}
-              {shortModel && (
-                <>
-                  {(cluster.assignedRole || !cluster.isCaptain) && <span aria-hidden="true" className="text-[var(--text-tertiary)]">·</span>}
-                  <span className="min-w-0 flex-1 truncate font-mono text-[var(--text-tertiary)]" title={row.observedModel}>
-                    {shortModel}
-                  </span>
-                </>
-              )}
-              {taskMeta && !liveNode && !cluster.isCaptain && <span className="sr-only">Multi-Agent</span>}
-            </span>
-
-            {/* Row 3: Conditional High-Value Row (Captain progress / Blocked reason / Unlinked parent / Duty) */}
-            {cluster.isCaptain && captainPlanSummary && (
-              <ResearchMainPlanProgress summary={captainPlanSummary} compact />
-            )}
-
-            {!cluster.isCaptain && isTaskIncompleteEnded && taskReason && (
-              <span
-                className="block truncate rounded bg-red-500/10 px-1.5 py-0.5 text-[9.5px] text-[var(--accent-red)]"
-                title={taskReason}
-              >
-                {taskReason}
-              </span>
-            )}
-
-            {showUnlinkedCreator && creatorLabel && (
-              <span
-                data-testid="canvas-session-creator"
-                className={`truncate text-[9.5px] font-medium ${parentConflict ? "text-[var(--accent-red)]" : "text-[var(--accent-orange)]"}`}
-              >
-                {creatorLabel}
-              </span>
-            )}
-
-            {!cluster.isCaptain && cluster.workflowDuty && !(isTaskIncompleteEnded && taskReason) && (
-              <span className="block truncate text-[9.5px] text-[var(--text-tertiary)]" title={cluster.workflowDuty}>
-                {cluster.workflowDuty}
-              </span>
-            )}
-
-            {/* Row 4: Whisper-quiet metadata line (no noisy box borders for zero/routine fields!) */}
-            <div className="research-fleet-footer text-[9px] text-[var(--text-tertiary)]">
-              <span data-testid="canvas-session-origin" className="shrink-0">
-                {originGlyph(origin)}
-              </span>
-              {delegatedCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="shrink-0 font-medium text-[var(--accent-blue)]">
-                    Multi-Agent ×{delegatedCount}
-                  </span>
-                </>
-              )}
-              <span aria-hidden="true">·</span>
-              <span
-                className={`inline-flex shrink-0 items-center gap-0.5 ${
-                  cluster.childSubs.length > 0
-                    ? "rounded border border-purple-500/25 bg-purple-500/10 px-1 py-0 font-medium text-[var(--accent-purple-text)]"
-                    : "text-[var(--text-tertiary)]"
-                }`}
-              >
-                <span>
-                  Subagent ×{cluster.childSubs.length}
-                  {liveSubCount > 0 ? ` (${liveSubCount})` : ""}
-                </span>
-                <Icon path={isExpanded ? mdiChevronDown : mdiChevronRight} size={0.44} />
-              </span>
-              {planTaskSummary?.dependsOn && planTaskSummary.dependsOn.length > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="shrink-0">依赖 {planTaskSummary.dependsOn.length}</span>
-                </>
+            <div className="research-node-summary">
+              {cluster.isCaptain && captainPlanSummary ? <ResearchMainPlanProgress summary={captainPlanSummary} compact />
+                : description && <span className="research-node-objective" title={description}>{description}</span>}
+              {showUnlinkedCreator && creatorLabel ? (
+                <span data-testid="canvas-session-creator" title={creatorLabel}
+                  className={`block truncate ${parentConflict ? "text-[var(--accent-red)]" : ""}`}>{creatorLabel}</span>
+              ) : progress && progress !== description && (
+                <span className="research-node-progress" title={progress}>{cleanCommunicationSummary(progress, 100)}</span>
               )}
             </div>
+
+            {(originLabel || delegatedCount > 0 || childCount > 0 || dependencies > 0) && (
+              <span className="research-fleet-footer">
+                {originLabel && <span data-testid="canvas-session-origin">{originLabel}</span>}
+                {childCount > 0 && <span className="inline-flex items-center gap-0.5" title={liveSubCount ? `${liveSubCount} 个运行中` : undefined}>
+                  子代理 ×{childCount}
+                  <Icon path={isExpanded ? mdiChevronDown : mdiChevronRight} size={0.44} />
+                </span>}
+                {delegatedCount > 0 && <span>Multi-Agent ×{delegatedCount}</span>}
+                {dependencies > 0 && <span>依赖 {dependencies}</span>}
+              </span>
+            )}
           </button>
 
           {/* Dedicated Bottom Bar: Left=Stats, Right=Actions (zero collision!) */}
@@ -905,7 +929,7 @@ export function ResearchAgentCanvas({
               <button
                 type="button"
                 className="research-fleet-mini-btn text-[var(--accent-text)]"
-                aria-label={`查看 ${cluster.title} 会话详情`}
+                aria-label={`查看 ${title} 会话详情`}
                 title="查看会话详情与纠偏"
                 onClick={event => {
                   event.stopPropagation();
@@ -919,10 +943,10 @@ export function ResearchAgentCanvas({
                   type="button"
                   className="research-fleet-remove"
                   disabled={removalPending}
-                  aria-label={`从当前批次移除 ${cluster.title}`}
+                  aria-label={`从当前批次移除 ${title}`}
                   onClick={event => {
                     event.stopPropagation();
-                    onRemoveSession(row.sessionId!, cluster.title);
+                    onRemoveSession(row.sessionId!, title);
                   }}
                 >
                   移除
@@ -935,22 +959,12 @@ export function ResearchAgentCanvas({
     );
   };
 
-  const renderPlanNode = (node: CanvasNode, item: Extract<TopologyItem, { kind: "plan" }>) => {
+  const renderPlanNode = (node: PositionedTopologyNode, item: Extract<TopologyItem, { kind: "plan" }>) => {
     const { plan, rawPlan, multiAgentCount } = item;
     const isExpanded = !collapsedPlanIds.has(rawPlan.id);
     const isHighlighted = highlightedPlanId === rawPlan.id;
     const incompleteEnded = plan.blocked + plan.failed;
     const incompletePercent = plan.effectiveTotal > 0 ? Math.min(100 - plan.progressPercent, Math.round((incompleteEnded / plan.effectiveTotal) * 100)) : 0;
-    const borderClass =
-      incompleteEnded > 0 && plan.state === "ended"
-        ? "border-l-[var(--accent-red)]"
-        : plan.isCancelled
-        ? "border-l-[var(--border-primary)]"
-        : plan.state === "ended"
-        ? "border-l-[var(--accent-green)]"
-        : plan.state === "queued"
-        ? "border-l-[var(--accent-orange)]"
-        : "border-l-[var(--accent-primary)]";
     const statusText =
       incompleteEnded > 0 && plan.state === "ended"
         ? `受阻/未完成 ${incompleteEnded}`
@@ -961,22 +975,11 @@ export function ResearchAgentCanvas({
         : plan.queued > 0 && plan.inProgress === 0
         ? `排队 ${plan.queued}`
         : triStateLabel(plan.state);
-    const statusClass =
-      incompleteEnded > 0 && plan.state === "ended"
-        ? "font-semibold text-[var(--accent-red)]"
-        : plan.isCancelled
-        ? "text-[var(--text-tertiary)]"
-        : plan.state === "ended"
-        ? "font-medium text-[var(--accent-green)]"
-        : plan.state === "queued"
-        ? "font-medium text-[var(--accent-orange)]"
-        : "font-medium text-[var(--accent-blue)]";
     return (
-      <div key={node.id} style={nodeStyle(node)} className="research-canvas-position flex items-center">
+      <div key={node.id} style={nodeStyle(node)} data-topology-node={node.id} className="research-canvas-position flex items-center">
         <div
-          className={`research-fleet-card research-fleet-card--plan h-full w-full ${borderClass} ${
-            isHighlighted ? "ring-2 ring-[var(--accent-primary)]" : ""
-          }`}
+          data-status={item.agent.status}
+          className={`research-fleet-card h-full w-full ${isHighlighted ? "ring-2 ring-[var(--accent-primary)]" : ""}`}
         >
           <button
             type="button"
@@ -985,19 +988,20 @@ export function ResearchAgentCanvas({
             aria-label={`${isExpanded ? "收起" : "展开"} Plan ${plan.label}`}
             onClick={() => togglePlan(rawPlan.id)}
             onFocus={() => revealNode(node)}
-            className="research-fleet-card-body focus-ring !justify-between !py-2"
+            className="research-fleet-card-body focus-ring"
           >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="min-w-0 flex-1 truncate text-[11.5px] font-semibold text-[var(--text-primary)]" title={plan.label}>
-                Plan · {plan.label}
+            <span className="research-node-header">
+              <span className="research-node-heading">
+                <span className="min-w-0 flex-1 truncate text-[13px] font-semibold" title={plan.label}>Plan · {plan.label}</span>
+                <Icon path={isExpanded ? mdiChevronDown : mdiChevronRight} size={0.5} className="shrink-0 text-[var(--text-secondary)]" />
               </span>
-              <span className="shrink-0 font-mono text-[9px] text-[var(--text-tertiary)]">
-                1:{multiAgentCount} Multi-Agent
+              <span className="research-node-pills">
+                <span className="research-node-step" title={item.stageLabel}>{item.stepLabel}</span>
+                <span className="text-[var(--text-secondary)]">1:{multiAgentCount} Multi-Agent</span>
               </span>
-              <Icon path={isExpanded ? mdiChevronDown : mdiChevronRight} size={0.5} className="shrink-0 text-[var(--text-tertiary)]" />
             </span>
 
-            <div className="space-y-1.5">
+            <div className="shrink-0 space-y-1">
               <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-tertiary)]">
                 <div className="h-full bg-[var(--accent-green)] transition-all duration-300" style={{ width: `${plan.progressPercent}%` }} />
                 {incompletePercent > 0 && (
@@ -1005,7 +1009,7 @@ export function ResearchAgentCanvas({
                 )}
               </div>
               <div className="flex items-center justify-between gap-1.5 text-[10px]">
-                <span className={statusClass}>
+                <span className="research-node-status truncate" data-status={item.agent.status}>
                   {statusText}
                   {plan.cancelled > 0 && !plan.isCancelled ? ` · 已取消 ${plan.cancelled}` : ""}
                   {plan.inProgress > 0 && plan.queued > 0 ? ` · 排队 ${plan.queued}` : ""}
@@ -1021,44 +1025,23 @@ export function ResearchAgentCanvas({
     );
   };
 
-  const renderPlanTaskNode = (node: CanvasNode, item: Extract<TopologyItem, { kind: "plan-task" }>) => {
+  const renderPlanTaskNode = (node: PositionedTopologyNode, item: Extract<TopologyItem, { kind: "plan-task" }>) => {
     const { planId, task, rawTask } = item;
     const taskKey = `${planId}:${task.id}`;
     const isExpanded = expandedTaskIds.has(taskKey);
     const parentPlan = filteredPlans.find(plan => plan.id === planId);
     const taskHeadline = resolveAgentLabel(labelLookups, { sessionId: task.sessionId, planId, taskId: task.id, role: task.role });
+    const objective = readableLabel(task.task) || taskHeadline;
     const taskMeta = planTaskStatusMeta(task.rawStatus, task.error);
     const isIncompleteEnded = taskMeta.tone === "blocked" || taskMeta.tone === "failed";
-    const waitLabel = isIncompleteEnded
-      ? readableLabel(task.error) || readableLabel(task.summary) || taskMeta.label
-      : taskMeta.tone === "cancelled"
-      ? taskMeta.label
-      : task.state === "ended"
-      ? "Ended"
-      : TREE_WAIT_TEXT[task.waitingReason ?? ""] ?? "Queued";
-    const statusChip =
-      taskMeta.tone === "blocked"
-        ? "Blocked · 未完成"
-        : taskMeta.tone === "failed"
-        ? "Failed · 未完成"
-        : taskMeta.tone === "cancelled"
-        ? taskMeta.label
-        : task.state === "ended"
-        ? "Ended"
-        : task.state === "queued"
-        ? "Queued"
-        : "Running";
+    const progress = readableLabel(task.error || task.summary) || TREE_WAIT_TEXT[task.waitingReason ?? ""];
+    const statusChip = taskMeta.label;
 
     return (
-      <div key={node.id} style={nodeStyle(node)} className="research-canvas-position flex items-center">
+      <div key={node.id} style={nodeStyle(node)} data-topology-node={node.id} className={`research-canvas-position research-plan-task-wrap flex items-center ${isExpanded ? "task-expanded" : ""}`}>
         <div
-          className={`research-fleet-card research-fleet-card--queued relative h-full w-full ${
-            isIncompleteEnded
-              ? "border-l-[var(--accent-red)] ring-1 ring-red-500/30"
-              : task.state === "queued"
-              ? "border-l-[var(--accent-orange)]"
-              : "border-l-[var(--border-primary)]"
-          }`}
+          data-status={item.agent.status}
+          className="research-fleet-card relative h-full w-full"
         >
           <button
             type="button"
@@ -1067,32 +1050,21 @@ export function ResearchAgentCanvas({
             data-task-status={task.rawStatus}
             aria-expanded={isExpanded}
             aria-label={`Plan 任务 ${taskHeadline}（${statusChip}）`}
-            title={readableLabel(task.error) || taskHeadline}
+            title={taskHeadline}
             onClick={() => toggleTask(taskKey)}
             onFocus={() => revealNode(node)}
             className="research-fleet-card-body focus-ring"
           >
-            <span className="flex min-w-0 items-center justify-between gap-1.5">
-              <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{taskHeadline}</span>
-              <span
-                className={`shrink-0 text-[9.5px] ${
-                  isIncompleteEnded
-                    ? "font-semibold text-[var(--accent-red)]"
-                    : task.state === "queued"
-                    ? "font-medium text-[var(--accent-orange)]"
-                    : "text-[var(--text-secondary)]"
-                }`}
-              >
-                {statusChip}
+            <span className="research-node-header">
+              <span className="research-node-heading">
+                <span className="min-w-0 flex-1 truncate text-[13px] font-semibold" title={item.agent.rawRole}>{item.agent.role}</span>
+                <span className="research-node-status" data-status={item.agent.status} title={readableLabel(task.error) || undefined}>{statusChip}</span>
               </span>
+              {renderNodeMeta(node, rawTask.requestedModel)}
             </span>
-
-            <span className="flex items-center justify-between gap-1.5 text-[9.5px] text-[var(--text-tertiary)]">
-              <span className={`min-w-0 truncate ${isIncompleteEnded ? "text-[var(--accent-red)]" : ""}`}>{waitLabel}</span>
-              <span className="shrink-0 font-mono">
-                {task.queueRank ? `#${task.queueRank}` : readableLabel(task.id)}
-                {rawTask.dependsOn && rawTask.dependsOn.length > 0 ? ` · 依赖${rawTask.dependsOn.length}` : ""}
-              </span>
+            <span className="research-node-summary">
+              <span className="research-node-objective" title={objective}>{objective}</span>
+              {progress && progress !== objective && <span className="research-node-progress" title={progress}>{cleanCommunicationSummary(progress, 100)}</span>}
             </span>
           </button>
 
@@ -1104,7 +1076,7 @@ export function ResearchAgentCanvas({
                   <button
                     type="button"
                     className="research-fleet-mini-btn text-[var(--text-secondary)]"
-                    aria-label={`打开 ${task.role} 排队管理`}
+                    aria-label={`打开 ${item.agent.role} 排队管理`}
                     onClick={event => {
                       event.stopPropagation();
                       onOpenQueue(planId);
@@ -1131,8 +1103,8 @@ export function ResearchAgentCanvas({
 
           {isExpanded && (
             <div className="absolute left-0 top-[calc(100%+4px)] z-popover w-56 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-2 text-[10.5px] text-[var(--text-secondary)] shadow-md">
-              <p className="font-medium text-[var(--text-primary)]">
-                {task.role}{readableLabel(task.id) ? ` · ${readableLabel(task.id)}` : ""}
+              <p className="font-medium text-[var(--text-primary)]" title={item.agent.rawRole}>
+                {item.agent.role}{readableLabel(task.id) ? ` · ${readableLabel(task.id)}` : ""}
               </p>
               {isIncompleteEnded && (
                 <p className="mt-1 font-medium text-[var(--accent-red)]">
@@ -1147,7 +1119,7 @@ export function ResearchAgentCanvas({
     );
   };
 
-  const renderSubagentRoleNode = (node: CanvasNode, item: Extract<TopologyItem, { kind: "subagent-role" }>) => {
+  const renderSubagentRoleNode = (node: PositionedTopologyNode, item: Extract<TopologyItem, { kind: "subagent-role" }>) => {
     const { sessionId, group, expandKey } = item;
     const parentCluster = clusterById.get(sessionId);
     const current = group.latest;
@@ -1155,10 +1127,10 @@ export function ResearchAgentCanvas({
     const hasMultiple = group.executions.length > 1;
     const isExpanded = expandedRoleKeys.has(expandKey);
     const roleLive = group.executions.some(ex => !(stale && ex.source === "observation") && isLive(ex.status));
-    const shortModel = shortModelName(current.observedModel);
+    const progress = readableLabel(current.summary ?? current.output);
 
     return (
-      <div key={node.id} style={nodeStyle(node)} className="research-canvas-position relative group">
+      <div key={node.id} style={nodeStyle(node)} data-topology-node={node.id} className="research-canvas-position relative group">
         {hasMultiple && !isExpanded && (
           <>
             {group.executions.length > 2 && (
@@ -1183,8 +1155,8 @@ export function ResearchAgentCanvas({
           }}
           aria-label={
             hasMultiple
-              ? `${isExpanded ? "收起" : "展开"} ${roleLabel(group.roleName)} 的 ${group.executions.length} 次 Subagent 执行`
-              : `查看 ${roleLabel(group.roleName)} 详情`
+              ? `${isExpanded ? "收起" : "展开"} ${item.agent.role} 的 ${group.executions.length} 次 Subagent 执行`
+              : `查看 ${item.agent.role} 详情`
           }
           aria-expanded={hasMultiple ? isExpanded : undefined}
           aria-controls={hasMultiple ? executionGroupId(expandKey) : undefined}
@@ -1193,48 +1165,33 @@ export function ResearchAgentCanvas({
             if (hasMultiple) toggleRoleRuns(expandKey);
             else onAgent(group.roleObj, current);
           }}
-          className={`relative z-10 h-full w-full research-fleet-card research-fleet-card--subagent focus-ring cursor-pointer ${
-            roleLive ? "border-l-[var(--accent-green)]" : "border-l-[var(--accent-purple)]"
-          }`}
+          data-status={item.agent.status}
+          className="research-fleet-card research-fleet-card--subagent relative z-10 h-full w-full focus-ring cursor-pointer"
         >
-          <span className="flex min-w-0 items-center gap-1.5">
-            <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${roleLive ? "bg-emerald-500" : "bg-[var(--accent-purple)]"}`} />
-            <span className="min-w-0 flex-1 truncate text-[11.5px] font-semibold text-[var(--text-primary)]" title={roleLabel(group.roleName)}>
-              {roleLabel(group.roleName)}
+          <span className="research-node-header">
+            <span className="research-node-heading">
+              <span className="min-w-0 flex-1 truncate text-[13px] font-semibold" title={item.agent.rawRole}>{item.agent.role}</span>
+              <span className="research-node-status" data-status={item.agent.status}>
+                {canvasStatusLabel(current.status, roleLive, stale && current.source === "observation", statusLabel)}
+              </span>
             </span>
-            <span className="shrink-0 rounded border border-purple-500/20 bg-purple-500/10 px-1.5 py-0 text-[9.5px] font-medium text-[var(--accent-purple-text)]">
-              Subagent ×{group.executions.length}
-            </span>
+            {renderNodeMeta(node, current.observedModel ?? current.requestedModel)}
           </span>
 
-          <span className="flex min-w-0 items-center gap-1.5 text-[10px] text-[var(--text-secondary)]">
-            <span className={canvasStatusTone(current.status, roleLive, false).text}>
-              {canvasStatusLabel(current.status, roleLive, stale && current.source === "observation", statusLabel)}
-            </span>
-            {shortModel && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="min-w-0 truncate font-mono text-[var(--text-tertiary)]" title={current.observedModel}>
-                  {shortModel}
-                </span>
-              </>
-            )}
+          <span className="research-node-summary">
+            {summary && <span className="research-node-objective" title={summary}>{summary}</span>}
+            {progress && progress !== summary && <span className="research-node-progress" title={progress}>{cleanCommunicationSummary(progress, 100)}</span>}
           </span>
-
-          <SubagentRoleFleetStats
-            parentSessionId={parentCluster?.sessionExec.sessionId}
-            parentStatus={parentCluster?.sessionExec.status ?? "idle"}
-            roleName={group.roleName}
-            fallbackCount={group.executions.length}
-            visible={visible}
-          />
-
-          <div className="research-fleet-box flex items-center justify-between gap-2 text-[10px]">
-            <span className="min-w-0 truncate text-[var(--text-secondary)]" title={summary}>
-              {summary || "无任务摘要"}
-            </span>
+          <div className="flex shrink-0 items-center justify-between gap-1 text-[10px] text-[var(--text-secondary)]">
+            <SubagentRoleFleetStats
+              parentSessionId={parentCluster?.sessionExec.sessionId}
+              parentStatus={parentCluster?.sessionExec.status ?? "idle"}
+              roleName={group.roleName}
+              fallbackCount={group.executions.length}
+              visible={visible}
+            />
             {hasMultiple && (
-              <span className="shrink-0 font-medium text-[var(--accent-purple)]">{isExpanded ? "收起 ▴" : "展开 ▾"}</span>
+              <span className="shrink-0 font-medium">{isExpanded ? "收起 ▴" : "展开 ▾"}</span>
             )}
           </div>
         </button>
@@ -1242,71 +1199,143 @@ export function ResearchAgentCanvas({
     );
   };
 
-  const renderSubagentRunNode = (node: CanvasNode, item: Extract<TopologyItem, { kind: "subagent-run" }>) => {
+  const renderSubagentRunNode = (node: PositionedTopologyNode, item: Extract<TopologyItem, { kind: "subagent-run" }>) => {
     const { group, execution, roundIndex } = item;
     const live = !(stale && execution.source === "observation") && isLive(execution.status);
     const task = (execution.prompt ?? execution.summary ?? execution.output ?? "").replace(/^Task:\s*/i, "").replace(/\s+/g, " ").trim();
-    const shortModel = shortModelName(execution.observedModel);
 
     return (
       <button
         key={node.id}
         type="button"
         data-testid="canvas-execution-node"
+        data-topology-node={node.id}
         data-expanded="true"
-        aria-label={`查看 ${roleLabel(group.roleName)} 第 ${roundIndex} 次详情`}
+        data-status={item.agent.status}
+        aria-label={`查看 ${item.agent.role} 第 ${roundIndex} 次详情`}
+        title={item.agent.rawRole}
         style={nodeStyle(node)}
         onFocus={() => revealNode(node)}
         onClick={() => onAgent(group.roleObj, execution)}
-        className={`research-canvas-execution research-fleet-card research-fleet-card--subagent focus-ring ${
-          live ? "border-l-[var(--accent-green)]" : "border-l-[var(--accent-purple)]"
-        }`}
+        className="research-canvas-execution research-fleet-card research-fleet-card--subagent focus-ring"
       >
-        <span className="flex items-center justify-between gap-1">
-          <span className="text-[11px] font-semibold text-[var(--text-primary)]">
-            #{roundIndex}
-            {roundIndex === group.executions.length ? " 最新" : ""}
+        <span className="research-node-header">
+          <span className="research-node-heading">
+            <span className="text-[11px] font-semibold">第 {roundIndex} 次{roundIndex === group.executions.length ? " · 最新" : ""}</span>
+            <span className="research-node-status" data-status={item.agent.status}>
+              {canvasStatusLabel(execution.status, live, stale && execution.source === "observation", statusLabel)}
+            </span>
           </span>
-          <span className={`truncate text-[10px] ${canvasStatusTone(execution.status, live, false).text}`}>
-            {canvasStatusLabel(execution.status, live, stale && execution.source === "observation", statusLabel)}
-          </span>
+          {renderNodeMeta(node, execution.observedModel ?? execution.requestedModel)}
         </span>
-        {shortModel && (
-          <span className="truncate font-mono text-[9.5px] text-[var(--text-tertiary)]" title={execution.observedModel}>
-            {shortModel}
-          </span>
-        )}
-        <div className="research-fleet-box">
-          <span className="line-clamp-2 text-[10.5px] leading-snug text-[var(--text-secondary)]" title={task}>
-            {task || "点击查看详细输出"}
-          </span>
-        </div>
-        <span className="flex items-center justify-between gap-2 text-[10px]">
-          <span className="text-[var(--text-tertiary)]">{execution.startedAt ? new Date(execution.startedAt).toLocaleTimeString() : "时间未记录"}</span>
-          <span className="font-medium text-[var(--accent-text)]">详情 →</span>
+        <span className="research-node-summary">
+          {task && <span className="research-node-objective" title={task}>{task}</span>}
+        </span>
+        <span className="flex shrink-0 items-center justify-between gap-2 text-[10px] text-[var(--text-secondary)]">
+          <span>{execution.startedAt ? new Date(execution.startedAt).toLocaleTimeString() : ""}</span>
+          <span className="font-medium">详情 →</span>
         </span>
       </button>
     );
   };
 
+  const renderCompactNode = (node: PositionedTopologyNode) => {
+    const { item } = node;
+    const { agent, kind } = item;
+    const headline = item.compactTitle ?? agent.label;
+    const tooltip = kind === "subagent-role" || (kind === "session" && agent.label === agent.role) ? agent.rawRole : agent.label;
+    const task = kind === "plan-task" ? item.task : kind === "session" ? item.planTask : undefined;
+    const taskMeta = task && planTaskStatusMeta(task.rawStatus, task.error);
+    let status = agent.status === "active" ? "进行中" : topologyStatusLabel[agent.status];
+    if (taskMeta) {
+      status = taskMeta.tone === "completed" || taskMeta.tone === "queued" ? taskMeta.label : taskMeta.shortLabel;
+    } else if (kind === "session" && agent.status === "failed" && item.cluster.sessionExec.status === "blocked") {
+      status = "受阻";
+    }
+    return <button key={node.id} type="button" style={nodeStyle(node)} data-topology-node={node.id}
+      data-node-kind={kind} data-status={agent.status} className={`research-overview-node research-fleet-card ${kind === "session" ? "research-fleet-node-wrap" : ""}`}
+      title={tooltip} aria-label={`聚焦 ${agent.label}`} aria-description={`${agent.role} · ${status}`}
+      onFocus={() => revealNode(node)}
+      onClick={() => {
+        setSelectedStep(null);
+        setFocusTarget({ nodeIds: [node.id] });
+      }}>
+      <strong title={tooltip}>{headline}</strong>
+      <span className="research-overview-status">
+        <span className="research-overview-dot" aria-hidden="true" />
+        {lod === "overview" && <>
+          {agent.role !== headline && kind !== "plan" && <span className="research-overview-role" title={agent.rawRole}>{agent.role}</span>}
+          <span className="research-overview-status-word">{status}</span>
+        </>}
+      </span>
+    </button>;
+  };
+
+  const renderRouterNode = (node: PositionedTopologyNode) => {
+    if (!routerInfo) return null;
+    const { fallbackChain, targets } = routerInfo;
+    const latestDecision = wave?.decision ?? routerInfo.latestDecision;
+    const providerChannel = routerChannel;
+    const activeModel = latestDecision?.routerModelObserved
+      ?? routerState?.policyModels?.find(model => model.channel === providerChannel)?.id
+      ?? (wave?.decision ? null : routerInfo.activeModel);
+    const fallbackUsed = latestDecision?.fallbackUsed ?? routerInfo.fallbackUsed;
+    const attempts = latestDecision?.attempts ?? (wave?.decision ? [] : routerInfo.attempts);
+    const latestTargets = targets.filter(target => latestDecision && target.decisionId === latestDecision.decisionId);
+    const latestQueued = latestTargets.filter(target => target.status === "queued").length;
+    let caption = targets.length ? `${targets.length} 项任务已纳入调度` : "正在旁观主控";
+    if (latestDecision) {
+      const outcome = latestQueued ? `${latestQueued} 项任务入队`
+        : latestTargets.length ? `分发 ${latestTargets.length} 项任务` : routerRouteLabel(latestDecision.route);
+      caption = outcome;
+    }
+    const latency = latestDecision ? `${latestDecision.latencyMs}ms` : null;
+    const channels = ["oc", "sqface", "official"] as const;
+    const activeHop = channels.findIndex(channel => channel === providerChannel);
+    return <button key={node.id} id={`${canvasId}-router-hub`} type="button" style={nodeStyle(node)}
+      data-topology-node={node.id} data-testid="canvas-router-hub" className={`rt-hub research-fleet-card fx-progress${lod === "detail" ? "" : " rt-hub--compact"}`}
+      aria-label="旁观路由节点" aria-description={routerChipLabel} aria-pressed={routerSelected}
+      onFocus={() => revealNode(node)}
+      onClick={openRouter}>
+      <span className="rt-hub-title">
+        <svg viewBox="-22 -17 44 34" aria-hidden="true"><DispatchBird /></svg>
+        <strong>旁观路由</strong>
+      </span>
+      {lod === "detail" ? <>
+        <span className="rt-model" title={activeModel ?? undefined}>
+          {activeModel ? shortResearchModel(activeModel) : providerChannel ? routerChipLabel : "等待模型观测"}
+        </span>
+        <span className="rt-chain" aria-label="OC · Sqface · 官方">
+          {fallbackChain.map((label, index) => {
+            const channel = channels[index]!;
+            const failed = attempts.some(attempt => attempt.channel === channel && !attempt.ok)
+              || (fallbackUsed && (activeHop > index || providerChannel === "fallback-rule") && !attempts.length);
+            const status = channel === providerChannel ? "current" : failed ? "failed" : "idle";
+            return <span key={channel} className="rt-hop" data-hop={status}>
+              <i aria-hidden="true" />{label}
+            </span>;
+          })}
+        </span>
+        <span className="rt-caption" title={latency ? `${caption} · ${latency}` : caption}>{caption}</span>
+      </> : <span className="rt-channel" title={activeModel ?? undefined}>{routerChipLabel}</span>}
+    </button>;
+  };
+
   const miniW = 136;
   const miniH = 82;
   const miniScale = Math.min((miniW - 8) / Math.max(1, scene.width), (miniH - 8) / Math.max(1, scene.height));
-  const totalPlansCount = filteredPlans.length;
-  const hasInlineExpansions = expandedSessionIds.size > 0 || expandedRoleKeys.size > 0;
+  const hasInlineExpansions = expandedSessionIds.size > 0 || expandedRoleKeys.size > 0 || expandedTaskIds.size > 0;
+  const hasOpenPlans = filteredPlans.some(plan => !collapsedPlanIds.has(plan.id));
 
   return (
-    <section className="research-agent-canvas overflow-hidden rounded-xl border border-[var(--border-primary)] bg-[var(--bg-secondary)]" aria-label="Agent 协作拓扑画布">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-primary)] px-3 py-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-          <Icon path={mdiAccountGroup} size={0.6} className="shrink-0 text-[var(--accent-text)]" />
+    <section className="research-agent-canvas rounded-xl border border-[var(--border-primary)] bg-[var(--bg-secondary)]" aria-label="Agent 协作拓扑画布">
+      <header className="research-canvas-toolbar">
+        <div className="research-canvas-title">
+          <Icon path={mdiAccountGroup} size={0.6} className="shrink-0" />
           {tenureTitle && (
-            <>
-              <span className="truncate">{tenureTitle}</span>
-              <span aria-hidden="true" className="text-[var(--text-tertiary)]">·</span>
-            </>
+            <span className="truncate" title={tenureTitle}>{tenureTitle}</span>
           )}
-          <span className={`shrink-0 ${tenureTitle ? "font-normal text-[var(--text-tertiary)]" : ""}`}>{overviewTitle}</span>
+          <span className={tenureTitle ? "shrink-0 font-medium text-[var(--text-secondary)]" : "truncate"}>{overviewTitle}</span>
           {tenureBadge && (
             <span
               className={`shrink-0 rounded-full border px-2 py-0 text-[10.5px] font-medium ${
@@ -1318,55 +1347,22 @@ export function ResearchAgentCanvas({
               {tenureBadge}
             </span>
           )}
-          <span className="text-[10.5px] font-normal text-[var(--text-tertiary)]">
-            {totalPlansCount > 0 ? `Plan ${totalPlansCount} · ` : ""}
-            Multi-Agent {query.trim() || hideEndedActive ? `${orderedClusters.length}/${clusters.length}` : clusters.length}
-            {totalSubagents > 0 ? ` · Subagent ${totalSubagents}` : ""}
-          </span>
         </div>
 
-        <input
-          type="search"
-          aria-label="搜索会话"
-          placeholder="过滤 Plan 或节点…"
-          value={query}
-          onChange={event => setQuery(event.target.value)}
-          className="min-w-[120px] flex-1 rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)] sm:max-w-[170px]"
-        />
-
-        <div className="flex flex-wrap items-center gap-1">
-          {endedCount > 0 && endedCount < clusters.length && (
-            <button
-              type="button"
-              aria-pressed={hideEnded}
-              onClick={() => setHideEnded(value => !value)}
-              className={`win11-btn px-2 py-1 text-[11px] ${hideEnded ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-text)]" : ""}`}
-            >
-              隐藏已结束 ({endedCount})
-            </button>
-          )}
-          {hasInlineExpansions && (
-            <button type="button" onClick={collapseAllInline} className="win11-btn px-2 py-1 text-[11px]" aria-label="收起执行卡片">
-              收起展开
-            </button>
-          )}
-          {collapsedPlanIds.size > 0 && (
-            <button type="button" onClick={() => setCollapsedPlanIds(new Set())} className="win11-btn px-2 py-1 text-[11px]">
-              展开全部 Plan
-            </button>
-          )}
+        <div className="research-canvas-actions">
+          {routerInfo && <button type="button" onClick={() => replayDispatch()} className="research-toolbar-button research-replay-button">
+            <span aria-hidden="true">▷</span> 回放分发
+          </button>}
           <button
             type="button"
             data-testid="research-toggle-comm-feed"
             aria-pressed={commOpen}
             onClick={() => setCommOpenOverride(!commOpen)}
-            className={`win11-btn inline-flex items-center gap-1 px-2 py-1 text-[11px] ${
-              commOpen ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-text)]" : ""
-            }`}
-            title={commOpen ? "收起 Agent 通信动态" : "展开 Agent 通信动态"}
+            className="research-toolbar-button"
+            title="协作通信与研究成果"
           >
             <Icon path={mdiForumOutline} size={0.54} />
-            <span>通信动态{communications.length > 0 ? ` (${communications.length})` : ""}</span>
+            <span>通信与成果 ({communications.length + blackboardCount})</span>
             {unresolvedCommRequests > 0 && (
               <span
                 aria-label={`${unresolvedCommRequests} 条待回复求助`}
@@ -1374,49 +1370,66 @@ export function ResearchAgentCanvas({
               />
             )}
           </button>
-          <details className="relative">
-            <summary className="win11-btn list-none cursor-pointer px-2 py-1 text-[11px]" aria-label="连线图例">
-              图例
-            </summary>
-            <div className="absolute right-0 top-[calc(100%+4px)] z-20 flex w-60 flex-col gap-1.5 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-2.5 text-[11px] text-[var(--text-secondary)] shadow-md">
-              <span className="inline-flex items-center gap-2">
-                <span aria-hidden="true" className="w-4 border-t-2 border-[var(--accent-primary)]" />主 Agent → Plan（1:N 分派）
-              </span>
-              <span className="inline-flex items-center gap-2">
-                <span aria-hidden="true" className="w-4 border-t-2 border-[var(--accent-blue)]" />Plan → Multi-Agent 派发关系
-              </span>
-              <span className="inline-flex items-center gap-2">
-                <span aria-hidden="true" className="w-4 border-t-2 border-dashed border-[var(--accent-green)]" />节点进行中（Running）
-              </span>
-              <span className="inline-flex items-center gap-2">
-                <span aria-hidden="true" className="w-4 border-t-2 border-[var(--accent-red)]" />任务受阻 / 失败未完成
-              </span>
-              <span className="inline-flex items-center gap-2">
-                <span aria-hidden="true" className="w-4 border-t-2 border-dashed border-[var(--accent-purple)]" />Subagent 子代理与多轮展开
-              </span>
-              <span className="inline-flex items-center gap-2">
-                <span aria-hidden="true" className="w-4 border-t border-dashed border-[var(--accent-orange)]" />任务依赖 / 排队 / 交接
-              </span>
+          {routerInfo && <button type="button" className="research-toolbar-button research-router-chip"
+            aria-controls={`${canvasId}-router-hub`} aria-pressed={routerSelected} onClick={openRouter}>
+            <svg viewBox="-22 -17 44 34" aria-hidden="true"><DispatchBird /></svg>
+            旁观路由 · {routerChipLabel}
+          </button>}
+        </div>
+
+        <div className="research-canvas-scope" role="group" aria-label="画布范围">
+          <button type="button" onClick={fit} className="research-toolbar-button">全览</button>
+          <button type="button" onClick={focusActive} disabled={!activeNodeIds.length} className="research-toolbar-button">运行中</button>
+          <button type="button" onClick={() => setHideEnded(value => !value)} aria-pressed={hideEnded}
+            disabled={!endedNodeIds.size && !hideEnded} className="research-toolbar-button">隐藏已结束</button>
+        </div>
+
+        <div className="research-canvas-tools">
+          <input type="search" aria-label="搜索会话" placeholder="搜索节点…" value={query}
+            onChange={event => setQuery(event.target.value)} className="research-canvas-search" />
+          <details className="research-canvas-view" onBlur={event => {
+            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+          }} onKeyDown={event => {
+            if (event.key === "Escape" && event.currentTarget.open) {
+              event.stopPropagation();
+              event.currentTarget.open = false;
+              event.currentTarget.querySelector("summary")?.focus();
+            }
+          }}>
+            <summary className="research-toolbar-button"><span>视图</span><Icon path={mdiChevronDown} size={0.48} /></summary>
+            <div className="research-canvas-view-options">
+              <button type="button" className="research-toolbar-button" aria-pressed={showCommEdges}
+                onClick={() => setShowCommEdges(value => !value)}>通信连线</button>
+              <button type="button" className="research-toolbar-button" aria-pressed={showMinimap}
+                onClick={() => setShowMinimap(value => !value)}>缩略图</button>
+              <button type="button" className="research-toolbar-button" disabled={!hasInlineExpansions && !hasOpenPlans}
+                onClick={collapseAllInline}>收起全部</button>
+              {collapsedPlanIds.size > 0 && <button type="button" className="research-toolbar-button"
+                onClick={() => setCollapsedPlanIds(new Set())}>展开全部 Plan</button>}
+              <details className="research-canvas-legend">
+                <summary className="research-toolbar-button"><span>图例</span><Icon path={mdiChevronDown} size={0.48} /></summary>
+                <ul>
+                  <li><i className="research-legend-observation" />主控旁观</li>
+                  <li><i className="research-legend-dispatch" />旁观分发</li>
+                  <li><i style={{ color: "var(--text-secondary)" }} />执行计划</li>
+                  <li><i style={{ color: "var(--accent-green)" }} />运行中</li>
+                  <li><i style={{ color: "var(--accent-orange)" }} />依赖 / 排队 / 交接</li>
+                  <li><i style={{ color: "var(--accent-red)" }} />受阻 / 失败</li>
+                </ul>
+              </details>
             </div>
           </details>
-          {onCollapse && (
-            <button
-              type="button"
-              onClick={onCollapse}
-              className="win11-btn px-2 py-1 text-[11px]"
-              aria-label="收起历史批次拓扑"
-            >
-              收起
-            </button>
-          )}
+          {onCollapse && <button type="button" onClick={onCollapse} className="research-toolbar-button" aria-label="收起历史批次拓扑">收起</button>}
         </div>
-      </div>
+      </header>
 
+      <ResearchStepFlow steps={steps} selected={selectedStep} onSelect={focusStep} />
       <div className="research-canvas-body">
       <div
         ref={viewportRef}
         data-testid="research-canvas-viewport"
         data-scale={view.scale.toFixed(3)}
+        data-lod={lod}
         role="region"
         aria-label="Agent 调度拓扑画布"
         tabIndex={0}
@@ -1426,19 +1439,15 @@ export function ResearchAgentCanvas({
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         onLostPointerCapture={endDrag}
-        className={`relative h-[min(64vh,640px)] min-h-[440px] flex-1 min-w-0 overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)] ${
+        className={`research-canvas-viewport outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)] ${
           dragging ? "cursor-grabbing" : "cursor-grab"
         }`}
-        style={{
-          touchAction: "none",
-          backgroundColor: "var(--bg-primary)",
-          backgroundImage: "radial-gradient(color-mix(in srgb, var(--border-secondary) 42%, transparent) 1px, transparent 1px)",
-          backgroundSize: "20px 20px",
-        }}
       >
         <div
+          ref={worldRef}
           className="research-canvas-scene"
           style={{
+            "--canvas-scale": view.scale,
             transition: dragging ? "none" : undefined,
             position: "absolute",
             left: 0,
@@ -1447,18 +1456,22 @@ export function ResearchAgentCanvas({
             height: scene.height,
             transformOrigin: "0 0",
             transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
-          }}
+          } as CSSProperties}
         >
-          <svg aria-hidden="true" width={scene.width} height={scene.height} className="pointer-events-none absolute inset-0 overflow-visible">
+          {steps.map(step => {
+            const bounds = scene.stepBounds.get(step.index);
+            return bounds && <div key={step.index} className="research-step-lane" aria-hidden="true"
+              style={{ left: bounds.x - 12, top: bounds.y, width: bounds.width + 24, height: `calc(${bounds.height + 12}px + var(--research-lane-header-space))` }}>
+              <span className="research-step-lane-header">{step.label} · {laneCounts.get(step.index)} 项</span>
+            </div>;
+          })}
+          <svg aria-hidden="true" width={scene.width} height={scene.height} className="rt-wires">
             <defs>
-              <marker id={`${canvasId}-arrow-blue`} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
-                <path d="M 0 0.7 L 6.5 3.5 L 0 6.3 Z" fill="var(--accent-blue)" />
+              <marker id={`${canvasId}-arrow-neutral`} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                <path d="M 0 0.7 L 6.5 3.5 L 0 6.3 Z" fill="var(--text-secondary)" />
               </marker>
               <marker id={`${canvasId}-arrow-green`} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
                 <path d="M 0 0.7 L 6.5 3.5 L 0 6.3 Z" fill="var(--accent-green)" />
-              </marker>
-              <marker id={`${canvasId}-arrow-purple`} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
-                <path d="M 0 0.7 L 6.5 3.5 L 0 6.3 Z" fill="var(--accent-purple)" />
               </marker>
               <marker id={`${canvasId}-arrow-orange`} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
                 <path d="M 0 0.7 L 6.5 3.5 L 0 6.3 Z" fill="var(--accent-orange)" />
@@ -1468,62 +1481,35 @@ export function ResearchAgentCanvas({
               </marker>
             </defs>
 
+            {hubNode && mainNode && <path className="rt-observation-tether" d={researchWirePath(mainNode, hubNode)} />}
+            {hubNode && <g className="rt-passive-arcs">
+              {passiveDispatchTargets.map(target => <path key={target.id} className="rt-passive-arc" data-target-id={target.id}
+                d={researchDispatchPath(hubNode, sceneById.get(target.id)!)} />)}
+            </g>}
+
             {scene.nodes
-              .filter(node => node.parentId && sceneById.has(node.parentId))
+              .filter(node => node.item.kind !== "router" && node.parentId && sceneById.has(node.parentId))
               .map(node => {
                 const parent = sceneById.get(node.parentId!)!;
                 const item = node.item;
                 const isSubagentEdge = item.kind === "subagent-role" || item.kind === "subagent-run" || item.kind === "subagent-empty";
-                const isLiveEdge =
-                  (item.kind === "session" && !(stale && item.cluster.sessionExec.source === "observation") && isLive(item.cluster.sessionExec.status)) ||
-                  (item.kind === "plan" && item.plan.state === "in_progress") ||
-                  (item.kind === "subagent-role" && item.group.executions.some(ex => !(stale && ex.source === "observation") && isLive(ex.status))) ||
-                  (item.kind === "subagent-run" && !(stale && item.execution.source === "observation") && isLive(item.execution.status));
-                const isIncompleteEdge =
-                  (item.kind === "session" && Boolean(item.planTask) && ["blocked", "failed"].includes(planTaskStatusMeta(item.planTask?.rawStatus, item.planTask?.error).tone)) ||
-                  (item.kind === "plan-task" && ["blocked", "failed"].includes(planTaskStatusMeta(item.task.rawStatus, item.task.error).tone)) ||
-                  (item.kind === "plan" && item.plan.state === "ended" && item.plan.blocked + item.plan.failed > 0);
-                const isQueuedEdge =
-                  item.kind === "plan-task"
-                    ? item.task.state === "queued"
-                    : item.kind === "plan-awaiting" || (item.kind === "session" && normalizeWorkState(item.cluster.sessionExec.status) === "queued");
-
-                const stroke = isSubagentEdge
-                  ? isLiveEdge
-                    ? "var(--accent-green)"
-                    : "var(--accent-purple)"
-                  : isLiveEdge
-                  ? "var(--accent-green)"
-                  : isIncompleteEdge
-                  ? "var(--accent-red)"
-                  : isQueuedEdge
-                  ? "var(--accent-orange)"
-                  : "var(--accent-blue)";
-                const markerName = isSubagentEdge
-                  ? isLiveEdge
-                    ? "arrow-green"
-                    : "arrow-purple"
-                  : isLiveEdge
-                  ? "arrow-green"
-                  : isIncompleteEdge
-                  ? "arrow-red"
-                  : isQueuedEdge
-                  ? "arrow-orange"
-                  : "arrow-blue";
+                const { status } = item.agent;
+                const isLiveEdge = status === "active";
+                const color = status === "active" ? "green" : status === "failed" ? "red" : status === "queued" ? "orange" : "neutral";
 
                 return (
                   <g key={`parent-${node.id}`} data-testid="canvas-parent-edge">
                     <path
                       data-testid="canvas-relation-edge"
-                      d={orthogonalDownPath(parent, node)}
+                      d={researchWirePath(parent, node)}
                       fill="none"
-                      stroke={stroke}
-                      strokeWidth={item.kind === "subagent-run" ? 1.5 : 2}
-                      strokeDasharray={isSubagentEdge || isLiveEdge || isQueuedEdge ? "6 4" : undefined}
+                      stroke={color === "neutral" ? "var(--text-secondary)" : `var(--accent-${color})`}
+                      strokeWidth={isLiveEdge ? 2 : 1.5}
+                      strokeDasharray={isSubagentEdge || isLiveEdge || status === "queued" ? "6 4" : undefined}
                       strokeLinejoin="round"
                       className={isLiveEdge ? "research-fleet-edge-animated" : undefined}
-                      markerEnd={`url(#${canvasId}-${markerName})`}
-                      opacity={isLiveEdge ? 0.95 : 0.78}
+                      markerEnd={`url(#${canvasId}-arrow-${color})`}
+                      opacity={isLiveEdge ? 0.76 : color === "neutral" ? 0.33 : 0.55}
                     />
                   </g>
                 );
@@ -1537,7 +1523,7 @@ export function ResearchAgentCanvas({
                 <path
                   key={edge.id}
                   data-testid="canvas-dependency-edge"
-                  d={smoothStepPath(from.x + from.width, from.y + from.height / 2, to.x, to.y + to.height / 2)}
+                  d={researchWirePath(from, to)}
                   fill="none"
                   stroke="var(--accent-orange)"
                   strokeWidth="1.5"
@@ -1570,6 +1556,8 @@ export function ResearchAgentCanvas({
 
           {scene.nodes.map(node => {
             const { item } = node;
+            if (item.kind === "router") return renderRouterNode(node);
+            if (lod !== "detail") return renderCompactNode(node);
             switch (item.kind) {
               case "session":
                 return renderSessionCard(node, item.cluster, item.planTask);
@@ -1577,10 +1565,10 @@ export function ResearchAgentCanvas({
                 return renderPlanNode(node, item);
               case "plan-awaiting":
                 return (
-                  <div key={node.id} style={nodeStyle(node)} className="research-canvas-position flex items-center">
+                  <div key={node.id} style={nodeStyle(node)} data-topology-node={node.id} className="research-canvas-position flex items-center">
                     <div
                       data-testid="canvas-plan-awaiting-node"
-                      className="research-fleet-card research-fleet-card--queued h-full w-full justify-center gap-1 px-2.5 py-2 border-l-[var(--accent-orange)] text-left"
+                      data-status="queued" className="research-fleet-card research-fleet-card--placeholder h-full w-full"
                     >
                       <span className="text-[11px] font-semibold text-[var(--text-primary)]">先 Plan 后 Work</span>
                       <span className="text-[10px] text-[var(--text-secondary)]">主 Agent 尚未提交执行 Plan，制定 Plan 后显示与 Multi-Agent 的 1:N 对应关系。</span>
@@ -1593,8 +1581,8 @@ export function ResearchAgentCanvas({
                 return renderSubagentRoleNode(node, item);
               case "subagent-empty":
                 return (
-                  <div key={node.id} style={nodeStyle(node)} className="research-canvas-position flex items-center">
-                    <div className="research-fleet-card research-fleet-card--subagent h-full w-full justify-between border-l-[var(--accent-purple)]">
+                  <div key={node.id} style={nodeStyle(node)} data-topology-node={node.id} className="research-canvas-position flex items-center">
+                    <div className="research-fleet-card research-fleet-card--subagent h-full w-full">
                       <span className="text-[11px] text-[var(--text-secondary)]">该会话暂无 Subagent 执行记录</span>
                       <button
                         type="button"
@@ -1611,6 +1599,14 @@ export function ResearchAgentCanvas({
                 return renderSubagentRunNode(node, item);
             }
           })}
+          {showCommEdges && commEdges.length > 0 && <svg width={scene.width} height={scene.height} className="research-comm-arcs" aria-label="智能体通信连线">
+            {commEdges.map(edge => {
+              const from = sceneById.get(edge.fromNodeId), to = sceneById.get(edge.toNodeId);
+              return from && to && <ResearchCommunicationArc key={edge.id} edge={edge} from={from} to={to}
+                selected={edge.id === activeCommEdgeId} onSelect={() => openCommunicationEdge(edge)} />;
+            })}
+          </svg>}
+          <ResearchDispatchSky wave={wave} hub={hubNode} nodes={sceneById} size={scene} worldRef={worldRef} />
         </div>
 
         {/* Bottom-left floating zoom controls */}
@@ -1624,17 +1620,14 @@ export function ResearchAgentCanvas({
           <button type="button" onClick={() => zoom(1.25)} aria-label="放大画布" title="放大">
             <Icon path={mdiMagnifyPlusOutline} size={0.62} />
           </button>
-          <button type="button" onClick={fit} aria-label="适应画布" title="适应画布">
-            <Icon path={mdiArrowExpandAll} size={0.62} />
-          </button>
-          <button type="button" onClick={fitContent} aria-label="适应全部节点" title="缩放并居中显示全部 agent">
+          <button type="button" onClick={fit} aria-label="适应全部节点" title="缩放并居中显示全部智能体">
             <Icon path={mdiFitToPageOutline} size={0.62} />
           </button>
         </div>
 
         {/* Bottom-right compact SVG minimap */}
-        {scene.nodes.length > 0 && (
-          <svg className="research-fleet-minimap hidden sm:block" width={miniW} height={miniH} aria-hidden="true">
+        {showMinimap && scene.nodes.length > 0 && (
+          <svg className="research-fleet-minimap" width={miniW} height={miniH} aria-hidden="true">
             {scene.nodes.map(node => {
               let fill = "var(--accent-blue)";
               if (node.item.kind === "session") {
@@ -1677,7 +1670,7 @@ export function ResearchAgentCanvas({
           </svg>
         )}
 
-        {filteredClusters.length === 0 && filteredPlans.length === 0 && (
+        {scene.nodes.length === 0 && (
           <div className="absolute inset-0 flex items-center justify-center text-xs text-[var(--text-tertiary)]">没有匹配的节点</div>
         )}
       </div>
@@ -1685,6 +1678,13 @@ export function ResearchAgentCanvas({
       {commOpen && (
         <ResearchCommunicationFeed
           items={communications}
+          blackboard={blackboard}
+          routerDecisions={routerInfo?.recentDecisions}
+          focusRequest={hubFocus}
+          focusedMessageIds={activeCommEdgeId === null ? undefined : focusedEdge?.messageIds ?? []}
+          onClearPair={() => setActiveCommEdgeId(null)}
+          onReplayDecision={routerInfo ? replayDispatch : undefined}
+          onOpenEvidence={onOpenEvidence}
           mainSessionId={labelLookups.mainSessionId}
           sessionTitles={mergedSessionTitles}
           taskLabels={labelLookups.taskLabels}
@@ -1695,6 +1695,8 @@ export function ResearchAgentCanvas({
           planTaskRoles={labelLookups.planTaskRoles}
           onClose={() => {
             setCommOpenOverride(false);
+            setActiveCommEdgeId(null);
+            setHubFocus(undefined);
             setHighlightedCommSessions(new Set());
           }}
           onHighlightSessions={ids => setHighlightedCommSessions(new Set(ids))}

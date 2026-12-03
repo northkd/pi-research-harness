@@ -36,7 +36,7 @@ import { YoloComposerStrip } from "../access-grant/YoloIndicators.js";
 import { CommandInput } from "../chat/CommandInput.js";
 import { EditorPane } from "../editor-pane/EditorPane.js";
 import { ResWorkflowSpawnChoice } from "../research/ResWorkflowSpawnChoice.js";
-import { WorkspaceBillingControls, WorkspaceNavigation, WorkspaceTools } from "../split/WorkspaceNavigation.js";
+import { WorkspaceBillingControls, WorkspaceNavigation } from "../split/WorkspaceNavigation.js";
 import { SplitWorkspace } from "../split/SplitWorkspace.js";
 import { useOptionalSplitWorkspace } from "../split/SplitWorkspaceContext.js";
 import { LazyWorktreeSpawnDialog } from "../worktree/lazy-worktree-dialogs.js";
@@ -400,7 +400,6 @@ export function DirectoryHomeView({
       </header>
 
       {inFolderSplit && split ? (
-        <>
         <SplitWorkspace
           mode={split.split.mode}
           ratio={split.split.ratio}
@@ -411,8 +410,6 @@ export function DirectoryHomeView({
           editor={<EditorPane workspaceChrome />}
           keepMounted
         />
-        <WorkspaceTools />
-        </>
       ) : (
         pane
       )}

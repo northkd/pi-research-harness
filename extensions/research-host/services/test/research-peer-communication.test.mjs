@@ -6,14 +6,15 @@ import path from 'node:path';
 
 const implementations = [
   ['host', await import('../research-communication-service.mjs')],
-  ['overlay', await import('../../../../patches/dashboard-v0.20/overlay/packages/server/src/res-workflow/research-communication-service.mjs')],
+  ['dashboard', await import('../../../dashboard/packages/server/src/res-workflow/research-communication-service.mjs')],
+  ['overlay', await import('../../../releases/harness-0.20-ee2e0e0/patches/dashboard-v0.20/overlay/packages/server/src/res-workflow/research-communication-service.mjs')],
 ];
 const scope = { cwd: '/synthetic/project', ownerKey: 'operator', adoptionId: 'adopt-example', charterHash: 'sha256:example' };
 const plan = { id: 'dispatch-team', ...scope, parentSessionId: 'lead', rootSessionId: 'lead', tenureId: 'tenure-one' };
 const state = task => ['completed', 'failed', 'blocked', 'cancelled'].includes(task.rawStatus) ? 'ended'
   : task.rawStatus === 'queued' ? 'queued' : 'in_progress';
 
-function fixture(t, implementation) {
+function fixture(t, implementation, options = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'peer-communication-'));
   t.after(() => fs.rmSync(directory, { force: true, recursive: true }));
   const tasks = [
@@ -41,7 +42,7 @@ function fixture(t, implementation) {
     if (rejectedWrite(row)) throw new Error('synthetic write failure');
     disk.write(row);
   } };
-  const deps = { store, getSession: id => rows.find(row => row.id === id), listSessions: () => rows,
+  const deps = { ...options, store, getSession: id => rows.find(row => row.id === id), listSessions: () => rows,
     getPeerContext, getPeerTask: ({ planId, taskId }) => planId === plan.id ? tasks.filter(row => row.taskId === taskId).map(describe)[0] : null,
     authorize: async ({ sessionId }) => {
       const parent = rows.find(row => row.id === sessionId);
@@ -190,7 +191,7 @@ for (const [name, implementation] of implementations) {
   });
 
   test(`${name}: unicast pair limit survives restart while parent escalation and broadcasts stay available`, async t => {
-    const f = fixture(t, implementation);
+    const f = fixture(t, implementation, { maxPeerMessages: 8 });
     for (let i = 0; i < 8; i++) await f.call(i % 2 ? 'b' : 'a', note(i % 2 ? 'a' : 'b', 'round-' + i));
     f.restart();
     await f.call('a', note('b', 'round-0'));

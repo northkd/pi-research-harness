@@ -459,6 +459,7 @@ describe("folder split host (F17)", () => {
     expect(screen.getByTestId("split-chat-pane")).toBeTruthy();
     expect(screen.getByTestId("split-editor-pane")).toBeTruthy();
     expect(screen.getByTestId("workspace-navigation")).toBeTruthy();
+    expect(screen.queryByTestId("workspace-tools")).toBeNull();
     expect(screen.queryAllByRole("radio")).toHaveLength(0);
   });
 

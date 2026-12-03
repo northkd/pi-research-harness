@@ -93,6 +93,8 @@ export function createResearchCollaborationService(deps) {
     return {
       ...(typeof row?.name === 'string' && row.name ? { title: row.name } : {}),
       ...(typeof row?.model === 'string' && row.model ? { model: row.model } : {}),
+      ...(typeof p?.requestedModel === 'string' ? { requestedModel: p.requestedModel } : {}),
+      ...(['intelligence', 'commander', 'worker'].includes(p?.modelTier) ? { modelTier: p.modelTier } : {}),
       ...(typeof p?.role === 'string' ? { role: p.role } : {}),
       ...(task ? { task } : {}),
       ...(typeof p?.taskId === 'string' && p.taskId ? { taskId: p.taskId } : {}),
@@ -244,7 +246,8 @@ export function createResearchCollaborationService(deps) {
       await admitted(access); let state = get(access);
       if (reconcile(state)) state = save(state);
       const adopted = (await deps.connection(access)).adopted;
-      await admitted(access); return projection(state, adopted);
+      const scope = await deps.readResearchScope?.({ cwd: state.cwd, ownerKey: currentOf(state)?.dispatchOwnerKey ?? access.ownerKey });
+      await admitted(access); return projection(state, adopted, deps.researchState?.(scope));
     });
   }
 

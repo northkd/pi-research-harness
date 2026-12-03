@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildResearchSessionPrompt } from '../../../research-loop/src/workbench-session-tool.mjs';
-import { registerWorkbenchDispatchTool } from '../../../research-loop/src/workbench-dispatch-tool.mjs';
+import { buildResearchSessionPrompt } from '../../../releases/harness-0.20-ee2e0e0/extensions/research-loop/src/workbench-session-tool.mjs';
+import { registerWorkbenchDispatchTool } from '../../../releases/harness-0.20-ee2e0e0/extensions/research-loop/src/workbench-dispatch-tool.mjs';
 import { buildResearchSessionInitialPrompt as installedPrompt } from '../research-session-service.mjs';
 import { buildResearchSessionInitialPrompt as mirroredPrompt } from '../research-session-service.mjs';
 

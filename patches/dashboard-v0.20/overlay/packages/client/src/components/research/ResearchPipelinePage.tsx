@@ -31,9 +31,10 @@ import {
   ResearchDispatchQueueDrawer,
 } from "./ResearchCollaborationPanel.js";
 import { summarizePlansForScope } from "./research-plan-topology.js";
+import { collaborationSessionTitles, mainWavePlans } from "./research-flow-data.js";
 import { ResearchMainPlanProgress } from "./ResearchPlanProgressBar.js";
 import { ResearchPlanTodoPanel } from "./ResearchPlanTodoPanel.js";
-import { useResearchCollaboration } from "./use-research-collaboration.js";
+import { useResearchCollaboration, type CollaborationMember } from "./use-research-collaboration.js";
 import { ResearchAccessControls } from "./ResearchAccessControls.js";
 import { ResearchClaimPanels } from "./ResearchClaimPanels.js";
 import { ResearchOverviewAndBudget, STAGES } from "./ResearchOverviewAndBudget.js";
@@ -64,7 +65,9 @@ export function ResearchPipelinePage({
   refreshSignal,
   connectionGeneration,
   resyncWatch,
+  sessionCosts,
   onOpenArtifact,
+  onSelectSession,
   onOpenSource,
   surface = "legacy",
   onOpenAgents,
@@ -78,7 +81,9 @@ export function ResearchPipelinePage({
   refreshSignal?: string;
   connectionGeneration?: number;
   resyncWatch?: () => void;
+  sessionCosts?: Readonly<Record<string, number>>;
   onOpenArtifact?: (path: string) => void;
+  onSelectSession?: (sessionId: string) => void;
   onOpenSource?: (adoptionId: string, sourceId: string) => void;
   surface?: "legacy" | "workbench" | "agents";
   onOpenAgents?: () => void;
@@ -90,7 +95,7 @@ export function ResearchPipelinePage({
   const collaboration = useResearchCollaboration(cwd, visible, connectionGeneration);
   const [queueOpen, setQueueOpen] = useState(false);
   const [queuePlanId, setQueuePlanId] = useState<string | null>(null);
-  const [todoPlanId, setTodoPlanId] = useState<string | null>(null);
+  const [todoTarget, setTodoTarget] = useState<{ planId: string; taskId?: string } | null>(null);
   const openQueueModal = (planId?: string) => {
     setQueuePlanId(planId ?? null);
     setQueueOpen(true);
@@ -112,26 +117,13 @@ export function ResearchPipelinePage({
   const [selected, setSelection] = useState<{ scope: string; role: ConfiguredRole; execution?: ResearchExecution; stage: StageId | null } | null>(null);
   const [highlightedPlanId, setHighlightedPlanId] = useState<string | null>(null);
   const currentTenure = collaboration.snapshot?.tenures.find(row => row.id === collaboration.snapshot?.currentTenureId);
-  const collaborationSessionTitles = useMemo(() => {
-    const titles: Record<string, string> = {};
-    for (const tenure of collaboration.snapshot?.tenures ?? []) {
-      for (const [sid, snap] of Object.entries(tenure.snapshots ?? {})) {
-        if (snap?.title) titles[sid] = snap.title;
-      }
-    }
-    return titles;
-  }, [collaboration.snapshot]);
+  const sessionTitles = useMemo(() => collaborationSessionTitles(collaboration.snapshot), [collaboration.snapshot]);
   const mainPlanSummary = useMemo(
     () =>
       collaboration.snapshot && (currentTenure || collaboration.snapshot.plans.length > 0)
-        ? summarizePlansForScope(collaboration.snapshot.plans, {
-            tenureId: currentTenure?.id,
-            mainSessionId: collaboration.snapshot.currentMainSessionId,
-            sessionIds: currentTenure?.sessionIds,
-            sessionTitles: collaborationSessionTitles,
-          })
+        ? summarizePlansForScope(mainWavePlans(collaboration.snapshot, currentTenure), { sessionTitles })
         : null,
-    [collaboration.snapshot, currentTenure, collaborationSessionTitles],
+    [collaboration.snapshot, currentTenure, sessionTitles],
   );
   const workspaceRef = useRef<HTMLDivElement>(null);
   const [workspaceWidth, setWorkspaceWidth] = useState(0);
@@ -180,6 +172,7 @@ export function ResearchPipelinePage({
     return "teams";
   });
   const activeTab = surface === "agents" ? "teams" : surface === "workbench" && savedTab === "teams" ? "workflow" : savedTab;
+  const topologyOnly = activeTab === "teams";
   const [visitedTabs, setVisitedTabs] = useState<ResearchTabKey[]>([]);
   const shows = (tab: ResearchTabKey) => activeTab === tab || activeTab === "all";
   const keeps = (tab: ResearchTabKey) => shows(tab) || visitedTabs.includes(tab);
@@ -193,12 +186,12 @@ export function ResearchPipelinePage({
 
   const scope = JSON.stringify([apiBase, cwd, connectionGeneration, adoption?.id, state?.charter]);
   const selection = selected?.scope === scope ? selected : null;
-  useEffect(() => { setViewStage(null); setSelection(null); setHighlightedPlanId(null); setQueueOpen(false); setQueuePlanId(null); setTodoPlanId(null); setIntakeOpen(false); setIntakeVisited(false); setShowAllAttempts(false); setShowAllActions(false); }, [scope]);
+  useEffect(() => { setViewStage(null); setSelection(null); setHighlightedPlanId(null); setQueueOpen(false); setQueuePlanId(null); setTodoTarget(null); setIntakeOpen(false); setIntakeVisited(false); setShowAllAttempts(false); setShowAllActions(false); }, [scope]);
   const handleInspectQueueSession = (sessionId: string) => {
     setQueueOpen(false);
-    setTodoPlanId(null);
+    setTodoTarget(null);
     const observed = projection.executions.find(row => row.kind === "pi-session" && row.sessionId === sessionId);
-    let snapMeta: { title?: string; role?: string; model?: string; status?: string } | undefined;
+    let snapMeta: CollaborationMember | undefined;
     for (const tenure of [...(collaboration.snapshot?.tenures ?? [])].reverse()) {
       if (tenure.snapshots[sessionId]) {
         snapMeta = tenure.snapshots[sessionId];
@@ -206,7 +199,7 @@ export function ResearchPipelinePage({
       }
     }
     const roleName = snapMeta?.role || observed?.role || "Multi-Agent";
-    const execution: ResearchExecution = observed ?? {
+    const execution: ResearchExecution = {
       id: `session-${sessionId}`,
       sessionId,
       kind: "pi-session",
@@ -215,12 +208,15 @@ export function ResearchPipelinePage({
       status: snapMeta?.status ?? "unknown",
       role: snapMeta?.role,
       observedModel: snapMeta?.model,
+      ...observed,
+      requestedModel: snapMeta?.requestedModel ?? observed?.requestedModel,
+      modelTier: snapMeta?.modelTier ?? observed?.modelTier,
     };
     setSelection({ scope, role: { name: roleName, skills: [] }, execution, stage: null });
   };
-  const handleSelectPlan = (planId: string) => {
-    setHighlightedPlanId(prev => (prev === planId ? null : planId));
-    setTodoPlanId(prev => (prev === planId ? null : planId));
+  const handleOpenTodo = (planId: string, taskId?: string) => {
+    setHighlightedPlanId(planId);
+    setTodoTarget({ planId, taskId });
   };
   useEffect(() => { setIntakeOpen(false); }, [surface]);
   const selectedStage = viewStage ?? projection.stage;
@@ -234,7 +230,16 @@ export function ResearchPipelinePage({
   const chosenObserved = selection ? projection.executions.filter(row => row.source === "observation" && (
     row.id === selection.execution?.id || executionRoleName(row) === selection.role.name
     && (selection.stage === null || row.stage === selection.stage || !row.stage))) : [];
-  if (selection?.execution?.kind === "pi-session" && !chosenObserved.some(row => row.id === selection.execution?.id)) chosenObserved.push(selection.execution);
+  if (selection?.execution?.kind === "pi-session") {
+    const selectedExecution = selection.execution;
+    const index = chosenObserved.findIndex(row => row.id === selectedExecution.id);
+    if (index < 0) chosenObserved.push(selectedExecution);
+    else {
+      const observed = chosenObserved[index]!;
+      chosenObserved[index] = { ...observed, modelTier: selectedExecution.modelTier ?? observed.modelTier,
+        requestedModel: selectedExecution.requestedModel ?? observed.requestedModel };
+    }
+  }
   const initialLegacy = selection?.execution?.workflowRunId ? chosenLegacy.find(row => row.run.runId === selection.execution?.workflowRunId && row.step.key === selection.execution?.workflowKey) : undefined;
   if (loading) return <div className="flex h-full items-center justify-center text-sm text-[var(--text-tertiary)]">正在加载研究状态…</div>;
 
@@ -472,8 +477,10 @@ export function ResearchPipelinePage({
           Main Tab Content Viewport (Mica Canvas with Generous Breathing Room)
           ========================================================================= */}
       <div className={surface === "legacy" ? "contents" : "research-workspace-layout"}>
-      <div className={surface === "legacy" ? "min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 space-y-5" : "research-workspace-main"}>
-        <div className="research-execution-controls">
+      <div className={surface === "legacy"
+        ? `min-h-0 min-w-0 flex-1 px-4 py-4 space-y-5 ${topologyOnly ? "flex flex-col overflow-hidden" : "overflow-y-auto overflow-x-hidden"}`
+        : `research-workspace-main${topologyOnly ? " research-workspace-main--topology" : ""}`}>
+        <div className="research-execution-controls shrink-0">
           <ResearchMainAgentControls
             key={mainAgent.scope}
             controller={mainAgent}
@@ -496,11 +503,13 @@ export function ResearchPipelinePage({
               ) : undefined
             }
             planSlot={
-              mainPlanSummary ? (
+              mainPlanSummary && !shows("teams") ? (
                 <ResearchMainPlanProgress
                   summary={mainPlanSummary}
-                  selectedPlanId={todoPlanId ?? highlightedPlanId}
-                  onSelectPlan={handleSelectPlan}
+                  sessionTitles={sessionTitles}
+                  selectedPlanId={highlightedPlanId}
+                  onSelectPlan={setHighlightedPlanId}
+                  onOpenTodo={handleOpenTodo}
                 />
               ) : undefined
             }
@@ -515,30 +524,33 @@ export function ResearchPipelinePage({
           onInspectSession={handleInspectQueueSession}
         />
         <ResearchPlanTodoPanel
-          planId={todoPlanId}
+          planId={todoTarget?.planId ?? null}
+          initialTaskId={todoTarget?.taskId}
           snapshot={collaboration.snapshot}
           controller={collaboration}
-          onSelectPlan={planId => {
-            setTodoPlanId(planId);
-            setHighlightedPlanId(planId);
-          }}
-          onClose={() => setTodoPlanId(null)}
+          onSelectPlan={handleOpenTodo}
+          onClose={() => setTodoTarget(null)}
           onInspectSession={handleInspectQueueSession}
         />
         {surface === "workbench" && !adopted && <div className="research-intake-hint"><div><strong>接入已有研究资料</strong><p>选择目录资料与历史会话，核对来源后确认接入。</p></div><button type="button" className="research-workspace-action" onClick={openIntake}>开始接入</button></div>}
         {surface === "workbench" && (activeTab === "workflow" || activeTab === "all") && <ResearchStageOverview projection={projection} objective={objective} viewStage={viewStage} onSelectStage={setViewStage} onStartStage={stage => stageLauncher.current?.openStage(stage)} onOpenArtifact={onOpenArtifact} />}
         {/* TAB 1: Agent 协作网络 (Teams View) */}
         {keeps("teams") && (
-          <div hidden={!shows("teams")}>
+          <div hidden={!shows("teams")} className={shows("teams") ? `flex min-h-0 min-w-0 flex-col ${topologyOnly ? "flex-1" : "h-[min(680px,70dvh)]"}` : undefined}>
             <ResearchCollaborationPanel
               controller={collaboration}
               visible={visible && shows("teams")}
               projection={projection}
+              objective={objective}
+              sessionTitles={sessionTitles}
+              sessionCosts={sessionCosts ?? splitWorkspace?.sessionCosts}
               stale={observationStale}
               hideInlineToolbar
               highlightedPlanId={highlightedPlanId}
               onOpenQueue={openQueueModal}
-              onAgent={(role, execution) => setSelection({ scope, role, execution, stage: null })}
+              onOpenTodo={planId => setTodoTarget({ planId })}
+              onOpenEvidence={onOpenArtifact ?? splitWorkspace?.openInSplit}
+              onOpenSession={onSelectSession ?? splitWorkspace?.onSelectSession ?? handleInspectQueueSession}
             />
           </div>
         )}
@@ -784,6 +796,7 @@ export function ResearchPipelinePage({
           initialInstance={initialLegacy ? instanceKey(initialLegacy) : undefined}
           executions={chosenObserved}
           allExecutions={projection.executions}
+          sessionTitles={sessionTitles}
           cwd={cwd}
           initialExecution={selection.execution?.kind === "pi-session" || selection.execution?.source === "observation" ? selection.execution.id : undefined}
           observationsStale={observationStale}

@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 import { resolveInstalledResearchLoopRoot } from "../res-workflow/adoption-service.js";
 
@@ -8,6 +9,13 @@ const temporary: string[] = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
   await Promise.all(temporary.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+});
+
+it("discovers the canonical release when the launcher supplies no backend", async () => {
+  vi.stubEnv("PI_RESEARCH_LOOP_ROOT", undefined);
+  expect(await resolveInstalledResearchLoopRoot()).toBe(fileURLToPath(
+    new URL("../../../../../releases/harness-0.20-ee2e0e0/extensions/research-loop", import.meta.url),
+  ));
 });
 
 it("loads the exact backend selected by the portable launcher", async () => {

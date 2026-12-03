@@ -66,6 +66,8 @@ export const RESEARCH_WATCH_PATHS = [
 export interface SplitWorkspaceContextValue {
   sessionId: string;
   cwd: string;
+  onSelectSession?: (sessionId: string) => void;
+  sessionCosts: Readonly<Record<string, number>>;
   split: SplitState;
   updateSplit: (patch: Partial<SplitState>) => void;
   /** Set the content-area layout mode (header segmented switch). */
@@ -183,10 +185,13 @@ const absOf = (cwd: string, rel: string): string => (rel ? `${cwd}/${rel}` : cwd
 
 /** Stable empty terminals array — avoids a new [] identity each render. */
 const EMPTY_TERMINALS: TerminalSession[] = [];
+const EMPTY_SESSION_COSTS: Readonly<Record<string, number>> = {};
 
 interface ProviderProps {
   sessionId: string;
   cwd: string;
+  onSelectSession?: (sessionId: string) => void;
+  sessionCosts?: Readonly<Record<string, number>>;
   /** Responsive orientation (`h` desktop / `v` stacked); mirrored into persisted state. */
   orientation: SplitOrientation;
   /** Bridge filename-walk result (from `App`); optional so tests can omit it. */
@@ -236,6 +241,8 @@ interface ProviderProps {
 export function SplitWorkspaceProvider({
   sessionId,
   cwd,
+  onSelectSession,
+  sessionCosts: providedSessionCosts,
   orientation,
   fileResults = null,
   onFilenameSearch,
@@ -257,6 +264,9 @@ export function SplitWorkspaceProvider({
   onFocusConsumed,
   children,
 }: ProviderProps) {
+  const parentWorkspace = useContext(SplitWorkspaceContext);
+  const selectSession = onSelectSession ?? parentWorkspace?.onSelectSession;
+  const sessionCosts = providedSessionCosts ?? parentWorkspace?.sessionCosts ?? EMPTY_SESSION_COSTS;
   // A session pane opened by direct URL renders before the session list hydrates,
   // so `cwd` is "" for a moment. A digest with no cwd is a guaranteed 400 -> null
   // baseline -> a false banner on the next touch; hold detection off until it lands.
@@ -527,6 +537,8 @@ export function SplitWorkspaceProvider({
     () => ({
       sessionId,
       cwd,
+      onSelectSession: selectSession,
+      sessionCosts,
       split,
       updateSplit,
       setMode,
@@ -560,7 +572,7 @@ export function SplitWorkspaceProvider({
       terminal,
       terminalActivated,
     }),
-    [sessionId, cwd, split, updateSplit, setMode, paneState, dispatch, ensureRevealed, openInSplit, openLiveTarget, openUrlTarget, openPluginTab, openDiffTab, openResearch, researchSurface, openFiles, filesRevealSignal, openChanges, changesRevealSignal, pendingScroll, consumePendingScroll, fileResults, filenameSearch, changedFiles, clearChanged, changeDetection, captureBaseline, trackedFileWrite, setBaseline, resyncWatch, researchChangeSignal, connectionGeneration, terminal, terminalActivated],
+    [sessionId, cwd, selectSession, sessionCosts, split, updateSplit, setMode, paneState, dispatch, ensureRevealed, openInSplit, openLiveTarget, openUrlTarget, openPluginTab, openDiffTab, openResearch, researchSurface, openFiles, filesRevealSignal, openChanges, changesRevealSignal, pendingScroll, consumePendingScroll, fileResults, filenameSearch, changedFiles, clearChanged, changeDetection, captureBaseline, trackedFileWrite, setBaseline, resyncWatch, researchChangeSignal, connectionGeneration, terminal, terminalActivated],
   );
 
   return (

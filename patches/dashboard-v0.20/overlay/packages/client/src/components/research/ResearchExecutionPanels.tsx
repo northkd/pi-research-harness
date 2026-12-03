@@ -1228,7 +1228,7 @@ export const ResearchExecutionPanels = forwardRef(function ResearchExecutionPane
 
                   {/* Keep the detailed list available, with the canvas as the compact default. */}
                   {fusionLayout === "canvas" ? (
-                    visibleClusters.length ? <ResearchAgentCanvas clusters={visibleClusters} stale={stale} relations={relations} onAgent={onAgent} statusLabel={researchStatusLabel} roleLabel={getSubagentRoleDisplayTitle} visible={visible} />
+                    visibleClusters.length ? <ResearchAgentCanvas clusters={visibleClusters} cwd={cwd} stale={stale} relations={relations} onAgent={onAgent} statusLabel={researchStatusLabel} roleLabel={getSubagentRoleDisplayTitle} visible={visible} />
                       : <div className="win11-card-subtle p-4 text-xs text-[var(--text-secondary)]">没有符合筛选条件的会话。</div>
                   ) : (
                   <div className="space-y-3.5">

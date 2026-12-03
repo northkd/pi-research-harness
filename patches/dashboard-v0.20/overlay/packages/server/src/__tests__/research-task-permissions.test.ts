@@ -11,15 +11,7 @@ import { ResearchSessionError } from '../res-workflow/research-session-service.m
 
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const json = (file: string, value: unknown) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
-function nativeRoot() {
-  let cursor = path.dirname(fileURLToPath(import.meta.url));
-  for (;;) {
-    const candidate = path.join(cursor, 'extensions/research-loop');
-    if (fs.existsSync(path.join(candidate, 'src/task-permissions.mjs'))) return candidate;
-    const parent = path.dirname(cursor); if (parent === cursor) throw new Error('Native research-loop fixture backend missing'); cursor = parent;
-  }
-}
-const researchLoopRoot = nativeRoot();
+const researchLoopRoot = fileURLToPath(new URL('../../../../../releases/harness-0.20-ee2e0e0/extensions/research-loop', import.meta.url));
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 async function fixture() {

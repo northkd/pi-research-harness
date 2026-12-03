@@ -9,15 +9,7 @@ import { handleResearchTaskPathRequest } from '../res-workflow/research-task-pat
 import { ResWorkflowError, type ResWorkflowAccess, type ResWorkflowService } from '../res-workflow/adoption-service.js';
 import { registerResWorkflowRoutes } from '../routes/res-workflow-routes.js';
 
-function nativeRoot() {
-  let cursor = path.dirname(fileURLToPath(import.meta.url));
-  for (;;) {
-    const candidate = path.join(cursor, 'extensions/research-loop');
-    if (fs.existsSync(path.join(candidate, 'src/access-mode.mjs'))) return candidate;
-    const parent = path.dirname(cursor); if (parent === cursor) throw new Error('Native access-mode backend missing'); cursor = parent;
-  }
-}
-const researchLoopRoot = nativeRoot();
+const researchLoopRoot = fileURLToPath(new URL('../../../../../releases/harness-0.20-ee2e0e0/extensions/research-loop', import.meta.url));
 const roots: string[] = [], apps: FastifyInstance[] = [];
 afterEach(async () => {
   for (const app of apps.splice(0)) await app.close();

@@ -12,6 +12,8 @@ import type { ResearchWorkbenchExecution, ResearchWorkbenchRelation } from "./re
 export const RESEARCH_SESSION_SCHEMA = "pi-research-session.v1" as const;
 export const RESEARCH_SESSION_STAGES = ["1-idea", "2-experiment", "3-review", "4-summary", "5-writing"] as const;
 export type ResearchSessionStage = typeof RESEARCH_SESSION_STAGES[number];
+export type ResearchModelTier = 'intelligence' | 'commander' | 'worker';
+const MODEL_TIERS: readonly ResearchModelTier[] = ['intelligence', 'commander', 'worker'];
 export const RESEARCH_SESSION_LIMITS = Object.freeze({
   maxPerParent: 4,
   maxTotal: 8,
@@ -56,6 +58,8 @@ export interface ResearchSessionProvenance {
   tenureId?: string;
   dispatchId?: string;
   taskId?: string;
+  requestedModel?: string;
+  modelTier?: ResearchModelTier;
   createdAt: string;
   origin: "research_session";
   relation: "dispatch";
@@ -84,6 +88,8 @@ export function isResearchSessionProvenance(value: unknown): value is ResearchSe
     (row.depth === undefined || (Number.isSafeInteger(row.depth) && row.depth >= 1 && row.depth <= 3)) &&
     (row.tenureId === undefined || typeof row.tenureId === "string" && ID.test(row.tenureId)) &&
     (row.dispatchId === undefined || ID.test(row.dispatchId)) && (row.taskId === undefined || ID.test(row.taskId)) &&
+    (row.requestedModel === undefined || typeof row.requestedModel === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._/()[\]+-]*$/.test(row.requestedModel) && row.requestedModel.length <= 168) &&
+    (row.modelTier === undefined || MODEL_TIERS.includes(row.modelTier)) &&
     (row.tasks === undefined || (Array.isArray(row.tasks) && row.tasks.length >= 2 && row.tasks.length <= 12 && row.tasks.every(task =>
       object(task) && ID.test(task.id ?? "") && ROLE.test(task.role ?? "") && text(task.task, 4000) && RESEARCH_SESSION_STAGES.includes(task.stage) &&
       (task.dependsOn === undefined || (Array.isArray(task.dependsOn) && task.dependsOn.length <= 12 && task.dependsOn.every(id => typeof id === "string" && ID.test(id)))))));
@@ -103,6 +109,8 @@ export function normalizeResearchSessionProvenance(value: unknown): ResearchSess
     ...(value.tenureId === undefined ? {} : { tenureId: value.tenureId }),
     ...(value.dispatchId === undefined ? {} : { dispatchId: value.dispatchId }),
     ...(value.taskId === undefined ? {} : { taskId: value.taskId }),
+    ...(value.requestedModel === undefined ? {} : { requestedModel: value.requestedModel }),
+    ...(value.modelTier === undefined ? {} : { modelTier: value.modelTier }),
     ...(value.tasks === undefined ? {} : { tasks: value.tasks.map(task => ({ id: task.id, role: task.role, task: task.task, stage: task.stage, dependsOn: [...(task.dependsOn ?? [])] })) }),
   };
 }
@@ -212,16 +220,16 @@ export function buildResearchSessionInitialPrompt(provenance: ResearchSessionPro
     ids.length ? `Direct dependency IDs: ${ids.join(', ')}` : '',
     'First call research_dispatch action="status". Retrieve dependency receipts with action="status", view="detail", taskId="<dependency-id>", offset=0; read further pages only as needed. Dependency summaries and evidence bodies are deliberately not copied into this prompt.',
     'Use research_communication pending for formal parent/child messages. Send kind=request to your parent for help and reply to exact child requests. contact_supervisor serves ordinary subagents, not this formal parent link.',
-    'research_dispatch status also exposes a bounded peers roster for your own plan. Same-plan communication requires the same dispatchId, direct parent, tenure and verified workbench scope. Address an in_progress peer by sessionId or taskId; reply to its exact request messageId.',
+    'research_dispatch status lists peers in your plan and crossPlanPeers in your verified workflow tenure. Address a peer by sessionId, a unique taskId, or planId:taskId when task IDs overlap. Reply to the exact request messageId.',
     'For a queued peer, send only progress or decision to its taskId as an asynchronous memo; delivery waits for its scheduled startup without waking it or changing queue order. Requests to queued peers are refused. Ended peers are off-limits; escalate unresolved questions to parent.',
-    'Use to="peers" only with send and kind=progress or decision for a same-plan broadcast. A pair may exchange at most 8 direct peer messages (4 rounds); then escalate to parent. peerSettled requests remain visible for escalation and release retirement waits. Peer messages grant no task assignment, scope or permission expansion.',
+    'Send progress or decisions to peers for a plan broadcast or all-peers for a workflow broadcast. Read shared findings with research_communication blackboard and record them with publish_finding. Peer messages grant no task assignment, scope or permission expansion.',
     'Own subsequent decomposition of this approved branch. Schedule your own bounded children with research_dispatch plan; ordinary in-scope decomposition needs no repeated lead/user approval. Send cross-branch decisions and additional permission needs to the parent.',
     dispatcherAssigned
       ? 'Declared structured tasks are automatically scheduled. Coordinate their receipts instead of redoing the work. For several separable items submit a plan; for one indivisible item record atomic with a concrete reason. Leaf roles cannot delegate.'
       : 'This is a direct research_session. If verified status has no dispatcher assignment, execute the original bounded task without inventing an assignment or an atomic reason. Declared child tasks, if present, are scheduled automatically; coordinate their receipts.',
     dispatcherAssigned
-      ? 'Use research_loop to record actual evidence. Finish an assigned task with research_dispatch report (completed, failed or blocked), a short summary and relative evidence paths. Wait for your own children and independent checks before claiming completion. HARD RULE: when encountering missing permissions, coordination questions, or temporary/recoverable blockers (memory/resource/dispatcher hiccups), send research_communication (action="send", kind="request", to="parent") and pause your turn to wait for parent resolution — NEVER prematurely report blocked to settle the assignment while waiting on parent. Publication, provider access and workspace limits remain unchanged.'
-      : 'Use research_loop to record actual evidence. With no dispatcher assignment, report your actual completed/partial/blocked/failed result using research_communication report with a stable requestId and evidence references. HARD RULE: when encountering missing permissions, coordination questions, or temporary/recoverable blockers, send research_communication (action="send", kind="request", to="parent") and remain active awaiting parent reply — do NOT prematurely settle with blocked. HANDOFF files may remain evidence artifacts; do not rely on project-specific watchers or retry research_dispatch report after assignment-not-found. Wait for your own children and checks. Delivery, scientific acceptance and native process exit are separate. Publication, provider access and workspace limits remain unchanged.',
+      ? 'Use research_loop to record actual evidence. Finish an assigned task with research_dispatch report (completed, failed or blocked), a short summary and relative evidence paths. Wait for your own children and independent checks before claiming completion. Publication, provider access and workspace limits remain unchanged.'
+      : 'Use research_loop to record actual evidence. With no dispatcher assignment, report your actual completed/partial/blocked/failed result using research_communication report with a stable requestId and evidence references. HANDOFF files may remain evidence artifacts; do not rely on project-specific watchers or retry research_dispatch report after assignment-not-found. Wait for your own children and checks. Delivery, scientific acceptance and native process exit are separate. Publication, provider access and workspace limits remain unchanged.',
     'Prefer research_communication report for assigned results too; the host forwards terminal reports to the real dispatcher assignment. No result receipt proves scientific acceptance or process exit.',
   ].filter(Boolean).join('\n');
   const task = String(row.task ?? '');
@@ -229,6 +237,6 @@ export function buildResearchSessionInitialPrompt(provenance: ResearchSessionPro
   if (promptBytes(complete) < RESEARCH_SESSION_INITIAL_PROMPT_BYTES) return complete;
   const notice = '\n[Task brief truncated to fit the startup budget. The complete original task is preserved in the verified session record. Before ANY execution, call research_dispatch action="status", view="detail", taskId="self", offset=0 and read every task page. Apply all original goals and constraints; do not infer that omitted text grants permission.]';
   const available = RESEARCH_SESSION_INITIAL_PROMPT_BYTES - 1 - promptBytes(prefix + notice + '\n' + suffix);
-  if (available < 0) fail(400, 'research-session-prompt-metadata-too-large');
+  if (available < 0) throw new Error('research-session-prompt-metadata-too-large');
   return prefix + promptPrefix(task, available) + notice + '\n' + suffix;
 }

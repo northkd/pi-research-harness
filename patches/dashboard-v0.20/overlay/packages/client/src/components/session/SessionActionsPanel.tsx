@@ -9,6 +9,9 @@
  * See change: add-session-actions-flyout.
  */
 import { toneAttr, toneIconClass, toneRowClass } from "@blackbelt-technology/pi-dashboard-client-utils/tone";
+import { SessionBillingCost } from "@blackbelt-technology/pi-dashboard-speed-plugin";
+import type { ArchivedSessionSummary } from "@blackbelt-technology/pi-dashboard-shared/browser-protocol.js";
+import { parseModelId } from "@blackbelt-technology/pi-dashboard-shared/model-id.js";
 import type { DashboardSession } from "@blackbelt-technology/pi-dashboard-shared/types.js";
 import { Icon } from "@mdi/react";
 import React from "react";
@@ -74,8 +77,10 @@ export function SessionActionsPanel({
   close,
   pluginContainer,
   label,
+  showInfo,
+  infoExtra,
 }: {
-  session: DashboardSession;
+  session: DashboardSession | ArchivedSessionSummary;
   panelRef: React.RefObject<HTMLDivElement | null>;
   triggerRef: React.RefObject<HTMLButtonElement | null>;
   cardRef: React.RefObject<HTMLElement | null>;
@@ -88,9 +93,12 @@ export function SessionActionsPanel({
   close: (restore: boolean) => void;
   pluginContainer?: HTMLElement | null;
   label: string;
+  showInfo?: boolean;
+  infoExtra?: React.ReactNode;
 }) {
   const sessionId = session.id;
-  const groups = groupsProp ?? (ctx ? deriveSessionMenu(session, ctx) : []);
+  const live = "status" in session ? session : undefined;
+  const groups = groupsProp ?? (ctx && live ? deriveSessionMenu(live, ctx) : []);
   const [expanded, setExpanded] = React.useState<Partial<Record<SessionMenuGroupId, boolean>>>({});
   const [hasPlugins, setHasPlugins] = React.useState(false);
   const pluginHostRef = React.useRef<HTMLDivElement>(null);
@@ -98,7 +106,7 @@ export function SessionActionsPanel({
   const pendingFocusRef = React.useRef<string | null>(null);
   const hadFocusRef = React.useRef(false);
 
-  useSideFlyoutPosition({ open: true, cardRef, panelRef, point: source === "contextmenu" ? point : null });
+  useSideFlyoutPosition({ open: true, cardRef, panelRef, point });
 
   // Outside click / touch / Escape. Escape is a document listener so it also
   // closes a hover-opened menu while focus sits on an unrelated element — and
@@ -237,8 +245,23 @@ export function SessionActionsPanel({
         const id = (e.target as HTMLElement).closest("[data-item-id]")?.getAttribute("data-item-id");
         if (id) focusedIdRef.current = id;
       }}
-      className="fixed z-popover min-w-[220px] max-w-[320px] overflow-y-auto overflow-x-hidden rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-secondary)] pb-1 shadow-lg"
+      className="fixed z-popover min-w-[min(220px,calc(100vw-16px))] max-w-[min(320px,calc(100vw-16px))] overflow-y-auto overflow-x-hidden rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-secondary)] pb-1 shadow-lg"
     >
+      {showInfo && (
+        <div data-testid="session-menu-info" className="border-b border-[var(--border-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+          <div className="flex items-center gap-2">
+            {live?.model && (
+              <span className="min-w-0 truncate" title={live.model}>
+                {parseModelId(live.model).modelId || live.model}{live.thinkingLevel ? ` (${live.thinkingLevel})` : ""}
+              </span>
+            )}
+            <span className="ml-auto shrink-0 font-mono tabular-nums">
+              <SessionBillingCost sessionId={sessionId} status={live?.status ?? "ended"} />
+            </span>
+          </div>
+          {infoExtra}
+        </div>
+      )}
       {beforeView.map(renderGroup)}
       <div
         hidden={!hasPlugins}

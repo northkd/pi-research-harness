@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { ResearchSessionError, RESEARCH_SESSION_LIMITS, RESEARCH_SESSION_STAGES, researchProvenanceOf, validateResearchTasks, readResearchSchedulingPolicy, researchParentConcurrency } from './research-session-service.mjs';
+import { findingFromReport } from './research-blackboard-service.mjs';
 
 export const RESEARCH_DISPATCH_LIMITS = Object.freeze({ maxTasks: 64, maxConcurrency: 64, maxPlans: 512, maxPlanBytes: 2 * 1024 * 1024, registrationGraceMs: 120_000, receiptRetryMs: 30_000 });
 const TERMINAL = new Set(['completed', 'failed', 'blocked']);
@@ -39,6 +40,8 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const fail = (status, code) => { throw new ResearchSessionError(status, code); };
 const string = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value);
 const scopeMatches = (plan, verified) => plan.cwd === verified.cwd && plan.charterHash === verified.charterHash && plan.adoptionId === verified.adoptionId && plan.ownerKey === verified.ownerKey;
+const sameTenure = (a, b) => (a.tenureId ?? null) === (b.tenureId ?? null);
+const localOwners = ['["host","inert-operator"]', '["urn:pi-dashboard:local-operator","local-operator"]'];
 const clone = value => structuredClone(value);
 const taskOrder = plan => {
   const order = new Map((plan.queueOrder ?? plan.tasks.map(task => task.id)).map((id, index) => [id, index]));
@@ -126,6 +129,7 @@ export function createResearchDispatchService(deps) {
   const activeFor = (sessionId, verified, tenureId) => [...plans.values()].filter(row => row.parentSessionId === sessionId && row.kind === 'plan' && !TERMINAL.has(row.status) && (!verified || scopeMatches(row, verified)) && (!tenureId || row.tenureId === tenureId));
   const publicPlan = (plan, compact = false) => ({ id: plan.id, clientPlanId: plan.clientPlanId, mode: plan.mode ?? 'tasks', parentSessionId: plan.parentSessionId, rootSessionId: plan.rootSessionId,
     ...(plan.tenureId ? { tenureId: plan.tenureId } : {}), revision: plan.revision ?? 1, status: plan.status,
+    ...(plan.routerDecision ? { routerDecision: clone(plan.routerDecision) } : {}),
     concurrency: plan.effectiveConcurrency ?? plan.concurrency, requestedConcurrency: plan.concurrency, schedulingPaused: plan.schedulingPaused === true,
     ...(plan.readOnly === true ? { readOnly: true } : {}), error: plan.error, suspendedReason: plan.suspendedReason,
     tasks: taskOrder(plan).map((row, index) => {
@@ -146,7 +150,7 @@ export function createResearchDispatchService(deps) {
   // when historical direct children share a parent and matching request tokens.
   function formalPeerSession(plan, task, session) {
     const p = researchProvenanceOf(session);
-    return session?.nativeRegistrationConfirmed !== false && p?.dispatchId === plan.id && p?.taskId === task.id
+    return session?.nativeRegistrationConfirmed !== false && !session?.originDeviceId && p?.dispatchId === plan.id && p?.taskId === task.id
       && p.parentSessionId === plan.parentSessionId && p.workflowCwd === plan.cwd
       && p.charterHash === plan.charterHash && p.adoptionId === plan.adoptionId
       && (p.tenureId ?? null) === (plan.tenureId ?? null)
@@ -171,24 +175,75 @@ export function createResearchDispatchService(deps) {
     }
     const state = researchDispatchPeerState(task, session);
     const sessionId = session?.id ?? (TERMINAL.has(task.status) ? storedSessionId : null);
-    return { taskId: task.id, role: task.role, stage: task.stage, state, rawStatus: task.status,
+    return { planId: plan.id, parentSessionId: plan.parentSessionId, taskId: task.id, role: task.role, stage: task.stage, state, rawStatus: task.status,
       waitingReason: task.waitingReason ?? null,
       registration: sessionId ? 'registered' : task.launchedAt ? 'pending' : 'not-started',
       sessionId,
       communicatable: { message: state === 'in_progress' ? true : state === 'queued' ? 'deferred' : false,
         request: state === 'in_progress' } };
   }
-  function getPeerContext(sessionId) {
+  function directPeer(row, scope) {
+    const p = researchProvenanceOf(row), owner = row?.principalOwner;
+    if (!p || p.schema !== 'pi-research-session.v1' || p.dispatchId !== undefined || p.taskId !== undefined
+        || row.nativeRegistrationConfirmed === false || row.originDeviceId || row.cwd !== scope.cwd || p.workflowCwd !== scope.cwd
+        || p.adoptionId !== scope.adoptionId || p.charterHash !== scope.charterHash || !sameTenure(p, scope)
+        || (owner ? JSON.stringify([owner.iss, owner.sub]) !== scope.ownerKey : !localOwners.includes(scope.ownerKey))
+        || (row.resWorkflow ?? row.pluginRefs?.['res-workflow']?.resWorkflow)?.canonicalCwd !== scope.cwd) return null;
+    const state = ENDED.has(row.status) || Number.isFinite(row.archivedAt) || deps.isSessionCompleted?.(p.spawnToken) ? 'ended' : 'in_progress';
+    return { planId: null, parentSessionId: p.parentSessionId, taskId: null, role: p.role, stage: p.stage, state, rawStatus: state === 'ended' ? 'completed' : 'running',
+      waitingReason: null, registration: 'registered', sessionId: row.id, communicatable: { message: state === 'in_progress', request: state === 'in_progress' } };
+  }
+  function listWorkflowPeers(scope, exclude = {}, availableSessions = sessions()) {
+    const roster = [];
+    for (const plan of plans.values()) {
+      if (plan.kind !== 'plan' || !scopeMatches(plan, scope) || !sameTenure(plan, scope) || plan.id === exclude.planId) continue;
+      for (const task of plan.tasks) {
+        if (TERMINAL.has(task.status)) continue;
+        const peer = peerTask(plan, task, availableSessions);
+        if (peer.state !== 'ended' && peer.sessionId !== exclude.sessionId) roster.push(peer);
+      }
+    }
+    for (const row of availableSessions) {
+      if (row.id === exclude.sessionId) continue;
+      const peer = directPeer(row, scope);
+      if (peer?.state === 'in_progress') roster.push(peer);
+    }
+    return roster;
+  }
+  function getPeerContext(sessionId, verified) {
     const session = deps.getSession(sessionId), p = researchProvenanceOf(session);
-    if (session?.nativeRegistrationConfirmed === false || !ID.test(p?.dispatchId ?? '') || !ID.test(p?.taskId ?? '')) return null;
+    if (!p || session.nativeRegistrationConfirmed === false || session.originDeviceId) return null;
+    if (!ID.test(p.dispatchId ?? '') || !ID.test(p.taskId ?? '')) {
+      if (!verified) return null;
+      const scope = { cwd: verified.cwd, ownerKey: verified.ownerKey, adoptionId: verified.adoptionId, charterHash: verified.charterHash, tenureId: p.tenureId ?? null };
+      const task = directPeer(session, scope);
+      if (!task) return null;
+      return { plan: { ...scope, id: null, parentSessionId: p.parentSessionId, rootSessionId: p.rootSessionId ?? p.parentSessionId },
+        task, state: task.state, peers: [], crossPlanPeers: listWorkflowPeers(scope, { sessionId }) };
+    }
     const plan = plans.get(p.dispatchId), task = plan?.tasks.find(row => row.id === p.taskId);
-    if (!plan || plan.kind !== 'plan' || !task || !formalPeerSession(plan, task, session)) return null;
+    if (!plan || plan.kind !== 'plan' || !task || verified && !scopeMatches(plan, verified) || !formalPeerSession(plan, task, session)) return null;
     const availableSessions = sessions(), own = peerTask(plan, task, availableSessions);
     if (own.sessionId !== sessionId) return null;
     return { plan: { id: plan.id, parentSessionId: plan.parentSessionId, rootSessionId: plan.rootSessionId,
       tenureId: plan.tenureId ?? null, cwd: plan.cwd, ownerKey: plan.ownerKey,
       charterHash: plan.charterHash, adoptionId: plan.adoptionId }, task: own, state: own.state,
-      peers: plan.tasks.filter(row => row.id !== task.id).map(row => peerTask(plan, row, availableSessions)) };
+      peers: plan.tasks.filter(row => row.id !== task.id).map(row => peerTask(plan, row, availableSessions)),
+      crossPlanPeers: listWorkflowPeers(plan, { planId: plan.id, sessionId }, availableSessions) };
+  }
+  function startupPeers(scope, assignment) {
+    const plan = plans.get(assignment?.dispatchId);
+    const samePlan = plan && scopeMatches(plan, scope) && sameTenure(plan, scope)
+      ? plan.tasks.filter(task => task.id !== assignment.taskId).map(task => peerTask(plan, task)).filter(peer => peer.state !== 'ended') : [];
+    const crossPlan = listWorkflowPeers(scope, { planId: plan?.id });
+    return [...samePlan.slice(0, 1), ...crossPlan.slice(0, 1), ...samePlan.slice(1), ...crossPlan.slice(1)];
+  }
+  function getMainPeerContext(verified, policy) {
+    const parent = verified.parent;
+    if (policy?.mainSessionId !== parent.id || !policy.tenureId || !['active', 'idle', 'streaming'].includes(parent.status)) return null;
+    const scope = { cwd: verified.cwd, ownerKey: verified.ownerKey, adoptionId: verified.adoptionId, charterHash: verified.charterHash, tenureId: policy.tenureId };
+    return { main: true, plan: { ...scope, id: null, parentSessionId: null, rootSessionId: parent.id },
+      task: { taskId: null, role: 'main' }, state: 'in_progress', peers: [], crossPlanPeers: listWorkflowPeers(scope, { sessionId: parent.id }) };
   }
   function getPeerTask({ planId, taskId }) {
     const plan = plans.get(planId), task = plan?.tasks.find(row => row.id === taskId);
@@ -337,11 +392,14 @@ export function createResearchDispatchService(deps) {
       if (reserved + normalized.length > deps.maxRootTasks) fail(409, 'research-dispatch-budget-limit');
     }
     if (plans.size >= RESEARCH_DISPATCH_LIMITS.maxPlans) fail(409, 'research-dispatch-store-capacity');
+    const createdAt = now().toISOString();
+    const routerDecision = deps.recentRouterDecision?.(verified, verified.parent.id, createdAt);
     const plan = {
       schema: 'pi-research-dispatch.v1', kind: 'plan', id, clientPlanId: planId, parentSessionId: verified.parent.id, rootSessionId,
       cwd: verified.cwd, ownerKey: verified.ownerKey, adoptionId: verified.adoptionId, charterHash: verified.charterHash,
       fingerprint, source, mode, ...(readOnly ? { readOnly: true } : {}), ...(policy?.tenureId ? { tenureId: policy.tenureId } : {}), depth, concurrency,
-      effectiveConcurrency: researchParentConcurrency(verified.parent, policy, concurrency), revision: 1, queueOrder: normalized.map(task => task.id), status: 'running', createdAt: now().toISOString(),
+      effectiveConcurrency: researchParentConcurrency(verified.parent, policy, concurrency), revision: 1, queueOrder: normalized.map(task => task.id), status: 'running', createdAt,
+      ...(routerDecision ? { routerDecision } : {}),
       tasks: normalized.map(task => ({ ...task, status: 'queued', requestId: 'dispatch-' + hash(id + ':' + task.id).slice(0, 40) })),
     };
     return persist(plan);
@@ -443,7 +501,9 @@ export function createResearchDispatchService(deps) {
               if (now().getTime() - startedAt >= graceMs) { task.status = 'recovery-required'; task.error = 'research-dispatch-worker-recovery-required'; }
               continue;
             }
-            task.spawnToken = researchProvenanceOf(child).spawnToken; task.sessionId = child.id;
+            const p = researchProvenanceOf(child);
+            task.spawnToken = p.spawnToken; task.sessionId = child.id;
+            if (p.requestedModel) Object.assign(task, { requestedModel: p.requestedModel, modelTier: p.modelTier });
             task.registeredAt ??= now().toISOString();
             if (ENDED.has(child.status) || awaitingResume) {
               terminalize(task, 'failed', 'research-dispatch-worker-ended-without-report');
@@ -523,6 +583,7 @@ export function createResearchDispatchService(deps) {
               taskContext: { dispatchId: plan.id, taskId: task.id, prerequisiteResults: dependencies.map(row => ({ id: row.id, summary: row.summary, evidence: row.evidence ?? [] })) },
             });
             task.status = 'running'; task.spawnToken = result.spawnToken;
+            if (result.requestedModel) Object.assign(task, { requestedModel: result.requestedModel, modelTier: result.modelTier });
             const child = childFor(plan, task); if (child) { task.sessionId = child.id; task.registeredAt = now().toISOString(); }
             delete task.error;
           } catch (error) {
@@ -781,6 +842,7 @@ export function createResearchDispatchService(deps) {
         delete task.pendingReopenPrompt;
         persist(plan); // A receipt becomes authoritative before freeing capacity.
       }
+      deps.harvestFinding?.(plan, findingFromReport(plan, task));
       await releaseReservation(provenance.spawnToken); // Also retry a previously failed durable pool release.
     }
     await advance();
@@ -828,9 +890,10 @@ export function createResearchDispatchService(deps) {
     }) : [];
     const historyCounts = { total: 0, completed: 0, failed: 0, blocked: 0, active: 0, queued: 0 };
     for (const plan of all) for (const task of plan.tasks) { historyCounts.total++; historyCounts[TERMINAL.has(task.status) || task.status === 'queued' ? task.status : 'active']++; }
-    const peerContext = getPeerContext(verified.parent.id);
+    const peerContext = policy?.mainSessionId === verified.parent.id ? getMainPeerContext(verified, policy) : getPeerContext(verified.parent.id, verified);
     const peers = peerContext && scopeMatches(peerContext.plan, verified) ? peerContext.peers : [];
-    return { status: 'ok', tool: 'research_dispatch', sessionId: verified.parent.id, peers: peers.slice(0, 32), omittedPeers: Math.max(0, peers.length - 32), plans: visible, planHistory: { total: all.length, shown: visible.length, counts: historyCounts }, atomicReason: atomic?.reason ?? null, collaborator: !!collaborator, brief, assignment: assignment[0] ?? null, declaredTasks: collaborator?.tasks?.length ?? 0, decisionRequired: !atomic && !all.length, childrenPending: all.some(plan => !TERMINAL.has(plan.status)), awaitingParentReply: deps.hasOpenParentRequest?.(verified.parent.id) === true };
+    const crossPlanPeers = peerContext?.crossPlanPeers ?? [];
+    return { status: 'ok', tool: 'research_dispatch', sessionId: verified.parent.id, peers: peers.slice(0, 32), omittedPeers: Math.max(0, peers.length - 32), crossPlanPeers: crossPlanPeers.slice(0, 32), omittedCrossPlanPeers: Math.max(0, crossPlanPeers.length - 32), plans: visible, planHistory: { total: all.length, shown: visible.length, counts: historyCounts }, atomicReason: atomic?.reason ?? null, collaborator: !!collaborator, brief, assignment: assignment[0] ?? null, declaredTasks: collaborator?.tasks?.length ?? 0, decisionRequired: !atomic && !all.length, childrenPending: all.some(plan => !TERMINAL.has(plan.status)), awaitingParentReply: deps.hasOpenParentRequest?.(verified.parent.id) === true };
   }
 
   async function manageQueueInternal(input) {
@@ -873,7 +936,18 @@ export function createResearchDispatchService(deps) {
   return {
     handle: input => serial(() => handleInternal(input)), tick: () => serial(advance),
     reopenAssignment: input => serial(() => reopenAssignmentInternal(input)),
-    getPeerContext, getPeerTask,
+    correlateRouterDecision: (scope, sessionId, decidedAt) => serial(() => {
+      // Wave 1A reports telemetry asynchronously, so it may arrive after the plan write.
+      for (const plan of plans.values()) {
+        if (plan.kind !== 'plan' || plan.parentSessionId !== sessionId || !scopeMatches(plan, scope) || plan.createdAt < decidedAt
+            || plan.routerDecision?.decidedAt > decidedAt) continue;
+        const routerDecision = deps.recentRouterDecision?.(scope, sessionId, plan.createdAt);
+        if (routerDecision && routerDecision.decisionId !== plan.routerDecision?.decisionId) persist({ ...plan, routerDecision });
+      }
+    }),
+    getPeerContext, getMainPeerContext, getPeerTask, startupPeers,
+    listFindings: scope => [...plans.values()].filter(plan => plan.kind === 'plan' && scopeMatches(plan, scope))
+      .flatMap(plan => plan.tasks.map(task => findingFromReport(plan, task)).filter(Boolean)),
     manageQueue: input => serial(() => manageQueueInternal(input)),
     listForScope: ({ cwd, ownerKey }) => [...plans.values()].filter(plan => plan.kind === 'plan' && plan.cwd === cwd && plan.ownerKey === ownerKey).map(plan => publicPlan(plan, true)),
     suspendSessions: (sessionIds, reason = 'research-collaboration-detached', tenureId) => serial(async () => {

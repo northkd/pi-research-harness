@@ -1,0 +1,93 @@
+.claude-plan-strip {
+  flex-shrink: 0;
+  min-width: 0;
+  border-top: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.claude-plan-strip__header,
+.claude-plan-strip__toggle,
+.claude-plan-strip__controls,
+.claude-plan-strip__item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.claude-plan-strip__header { min-height: 31px; padding-inline: 8px; }
+.claude-plan-strip__toggle { flex: 1; min-height: 30px; padding-inline: 4px; text-align: left; }
+.claude-plan-strip__toggle > svg { flex-shrink: 0; }
+.claude-plan-strip__title,
+.claude-plan-strip__headline,
+.claude-plan-strip__text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.claude-plan-strip__title { max-width: 35%; font-size: 11px; }
+.claude-plan-strip__headline { flex: 1; color: var(--text-primary); font-weight: 600; }
+.claude-plan-strip__cancelled { flex-shrink: 0; font-size: 10px; color: var(--text-tertiary); }
+.claude-plan-strip__count { flex: none; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+
+.claude-plan-strip__meter {
+  display: inline-flex;
+  flex: 0 0 clamp(18px, 6vw, 42px);
+  height: 3px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--border-primary);
+}
+.claude-plan-strip__meter > span { background: var(--accent-green-text); transition: width 150ms ease-out; }
+
+.claude-plan-strip__controls { flex: 0 1 auto; max-width: 52%; }
+.claude-plan-strip__waves { display: flex; align-items: center; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.claude-plan-strip__control {
+  flex: none;
+  padding: 3px 5px;
+  border-radius: 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.claude-plan-strip__control[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.claude-plan-strip button { cursor: pointer; }
+.claude-plan-strip button:disabled { cursor: default; }
+.claude-plan-strip button:not(:disabled):hover { background: var(--bg-hover); }
+.claude-plan-strip button:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+
+.claude-plan-strip__list {
+  max-height: min(12rem, 32dvh);
+  overflow-y: auto;
+  margin: 0;
+  padding: 0 12px 6px 24px;
+  list-style: none;
+}
+.claude-plan-strip__item { width: 100%; min-height: 24px; padding-inline: 4px; text-align: left; }
+.claude-plan-strip__marker { flex: 0 0 12px; text-align: center; font-weight: 650; }
+.claude-plan-strip__list [data-status="completed"] .claude-plan-strip__marker { color: var(--accent-green-text); }
+.claude-plan-strip__list [data-status="in_progress"] .claude-plan-strip__marker { color: var(--accent-blue-text); }
+.claude-plan-strip__list [data-status="in_progress"] .claude-plan-strip__text { color: var(--text-primary); font-weight: 650; }
+.claude-plan-strip__list [data-status="completed"] .claude-plan-strip__text,
+.claude-plan-strip__list [data-status="cancelled"] { color: var(--text-tertiary); text-decoration: line-through; }
+.claude-plan-strip__list [data-status="blocked"] { --plan-status-color: var(--severity-warning-fg); --plan-status-bg: var(--severity-warning-bg); }
+.claude-plan-strip__list [data-status="failed"] { --plan-status-color: var(--severity-error-fg); --plan-status-bg: var(--severity-error-bg); }
+.claude-plan-strip__status {
+  flex: none;
+  border-radius: 4px;
+  padding: 0 4px;
+  background: var(--plan-status-bg);
+  color: var(--plan-status-color);
+  font-size: 10px;
+}
+.claude-plan-strip__list [data-status="blocked"] .claude-plan-strip__marker,
+.claude-plan-strip__list [data-status="failed"] .claude-plan-strip__marker { color: var(--plan-status-color); }
+
+@media (max-width: 500px) {
+  .claude-plan-strip__header, .claude-plan-strip__toggle, .claude-plan-strip__controls { gap: 4px; }
+  .claude-plan-strip__header { padding-inline: 4px; }
+  .claude-plan-strip__cancelled { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .claude-plan-strip__meter > span { transition: none; }
+}

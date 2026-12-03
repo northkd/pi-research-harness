@@ -3,6 +3,26 @@
   "updatedAt": "2026-11-28",
   "provider": "cliproxy",
   "principle": "三档模型分发原则：智力模型负责顶层理论突破，指挥模型负责宏观规划、监督与对抗审查，工人模型负责高并发工具执行与数值闭环。同档位内额度耗尽时自动找同类型其他模型平替。Claude 模型仅注册不分配角色。",
+  "router": {
+    "schema": "pi-research-router-policy.v1",
+    "models": [
+      "cliproxy/OC-deepseek-v4.1-flash[1m]",
+      "cliproxy/sqface-deepseek-flash-1017[1m]",
+      "cliproxy/deepseek-flash[1m]"
+    ],
+    "channels": {
+      "cliproxy/OC-deepseek-v4.1-flash[1m]": "oc",
+      "cliproxy/sqface-deepseek-flash-1017[1m]": "sqface",
+      "cliproxy/deepseek-flash[1m]": "official"
+    },
+    "primaryTimeoutMs": 4500,
+    "fallbackTimeoutMs": 5000,
+    "circuitBreakerMs": 60000,
+    "maxTokens": 512,
+    "temperature": 0,
+    "failOpen": true,
+    "smoothAutoApprove": true
+  },
   "tiers": {
     "intelligence": {
       "name": "智力模型",

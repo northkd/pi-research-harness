@@ -1,10 +1,17 @@
 import type { ResearchWorkbenchRelation } from "@blackbelt-technology/pi-dashboard-shared/research-workbench.js";
-import type { ConfiguredRole, ResearchExecution, ResearchExecutionOriginKind } from "./research-projection.js";
-import type { CollaborationPlan, CollaborationPlanTask } from "./use-research-collaboration.js";
-import { resolveSessionParents, type CanvasNode, type CanvasSize } from "./research-agent-canvas-layout.js";
-import { cleanTaskHeadline, readableLabel } from "./research-agent-labels.js";
+import type { ResearchRouterChannel, ResearchRouterState, RouterDecisionRecord } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
+import type { ResearchModelTier } from "@blackbelt-technology/pi-dashboard-shared/research-session.js";
+import { RESEARCH_STAGE_IDS, type ConfiguredRole, type ResearchExecution, type ResearchExecutionOriginKind } from "./research-projection.js";
+import type { CollaborationCommunicationItem, CollaborationPlan, CollaborationPlanTask, CollaborationRouterDecision, CollaborationSnapshot, CollaborationTenure } from "./use-research-collaboration.js";
+import { layoutStagedTopology, resolveSessionParents, type CanvasBounds, type CanvasNode, type CanvasSize } from "./research-agent-canvas-layout.js";
+import { cleanTaskHeadline, readableLabel, researchRoleLabel, stripCommonTaskPrefix } from "./research-agent-labels.js";
 
 export type WorkTriState = "in_progress" | "queued" | "ended";
+
+export function tenurePlans(snapshot: CollaborationSnapshot, tenure: CollaborationTenure): CollaborationPlan[] {
+  const members = new Set(tenure.sessionIds.filter(id => !tenure.detachedSessionIds?.includes(id)));
+  return snapshot.plans.filter(plan => plan.tenureId ? plan.tenureId === tenure.id : members.has(plan.parentSessionId));
+}
 
 export interface PlanTaskProgressSummary {
   id: string;
@@ -19,10 +26,13 @@ export interface PlanTaskProgressSummary {
   dependsOn?: string[];
   error?: string;
   summary?: string;
+  requestedModel?: string;
+  modelTier?: ResearchModelTier;
 }
 
 export interface PlanSummary {
   id: string;
+  createdAt?: string;
   label: string;
   parentSessionId: string;
   state: WorkTriState;
@@ -87,7 +97,12 @@ export interface TopologySessionCluster {
   dependsOn?: string[];
 }
 
-export type TopologyItem =
+type TopologyItemData =
+  | {
+      kind: "router";
+      id: "router-hub";
+      parentId: string;
+    }
   | {
       kind: "session";
       id: string;
@@ -140,6 +155,66 @@ export type TopologyItem =
       roundIndex: number;
     };
 
+export type TopologyStatus = "active" | "queued" | "done" | "failed" | "cancelled" | "idle" | "stale";
+
+export interface TopologyStepAgent {
+  id: string;
+  label: string;
+  role: string;
+  rawRole: string;
+  status: TopologyStatus;
+  modelTier?: ResearchModelTier;
+}
+
+export interface TopologyStep {
+  index: number;
+  label: string;
+  activeCount: number;
+  queuedCount: number;
+  doneCount: number;
+  failedCount: number;
+  agents: TopologyStepAgent[];
+}
+
+export type TopologyItem = TopologyItemData & {
+  stepIndex: number | null;
+  stepLabel: string;
+  stageLabel: string;
+  agent: TopologyStepAgent;
+  compactTitle?: string;
+  hidden: boolean;
+};
+
+export interface TopologyDispatchTarget {
+  id: string;
+  key: string;
+  status: TopologyStatus;
+  decisionId?: string;
+}
+
+export interface TopologyRouterInfo {
+  activeModel: string | null;
+  providerChannel: ResearchRouterChannel | null;
+  fallbackChain: readonly ["OC", "Sqface", "官方"];
+  fallbackUsed: boolean;
+  attempts: RouterDecisionRecord["attempts"];
+  latestDecision: CollaborationRouterDecision | null;
+  recentDecisions: CollaborationRouterDecision[];
+  dispatchedTargetIds: string[];
+  targets: TopologyDispatchTarget[];
+}
+
+export interface TopologyCommunicationEdge {
+  id: string;
+  fromNodeId: string;
+  toNodeId: string;
+  count: number;
+  crossPlan: boolean;
+  latestIntent: CollaborationCommunicationItem["intent"];
+  latestSummary: string;
+  messageIds: string[];
+}
+
 export interface PositionedTopologyNode extends CanvasNode {
   parentId: string | null;
   depth: number;
@@ -157,6 +232,7 @@ export interface TopologyScene {
   height: number;
   nodes: PositionedTopologyNode[];
   edges: TopologyDependencyEdge[];
+  stepBounds: Map<number, CanvasBounds>;
 }
 
 const ENDED_STATUSES = new Set([
@@ -165,6 +241,19 @@ const ENDED_STATUSES = new Set([
 const QUEUED_STATUSES = new Set(["queued", "pending", "waiting"]);
 const BLOCKED_STATUSES = new Set(["blocked"]);
 const FAILED_STATUSES = new Set(["failed", "error", "stopped"]);
+const ACTIVE_STATUSES = new Set(["running", "streaming", "started", "launching", "stopping"]);
+const STAGE_LABELS: Record<string, string> = {
+  "1-idea": "调研与发散",
+  "2-experiment": "实验与验证",
+  "3-review": "对抗评审",
+  "4-summary": "结论核对",
+  "5-writing": "论文与审计",
+};
+
+export const topologyStatusLabel: Record<TopologyStatus, string> = {
+  active: "正在工作", queued: "排队中", done: "已完成", failed: "未完成",
+  cancelled: "已取消", idle: "待命", stale: "观测已过期",
+};
 
 export type PlanTaskStatusTone = "completed" | "cancelled" | "blocked" | "failed" | "queued" | "in_progress";
 
@@ -214,9 +303,9 @@ export function triStateLabel(state: WorkTriState): string {
   return "进行中";
 }
 
-export function shortPlanLabel(plan: Pick<CollaborationPlan, "id" | "clientPlanId">): string {
+export function shortPlanLabel(plan: Pick<CollaborationPlan, "id" | "clientPlanId">, maxLength = 22): string {
   const label = readableLabel(plan.clientPlanId) || readableLabel(plan.id) || "执行计划";
-  return clipText(label, 22);
+  return clipText(label, maxLength);
 }
 
 function clipText(value: string, maxLength: number): string {
@@ -230,12 +319,13 @@ function clipText(value: string, maxLength: number): string {
 export function humanPlanTitle(
   plan: Pick<CollaborationPlan, "id" | "clientPlanId" | "tasks">,
   sessionTitles?: Readonly<Record<string, string>>,
+  maxLength?: number,
 ): string {
   const tasks = plan.tasks ?? [];
-  if (tasks.length === 0) return shortPlanLabel(plan);
+  if (tasks.length === 0) return shortPlanLabel(plan, maxLength);
   const headlines = tasks.map(task => cleanTaskHeadline(task, sessionTitles)).filter(Boolean);
-  if (headlines.length === 0) return shortPlanLabel(plan);
-  if (headlines.length === 1) return clipText(headlines[0]!, 26);
+  if (headlines.length === 0) return shortPlanLabel(plan, maxLength);
+  if (headlines.length === 1) return clipText(headlines[0]!, maxLength ?? 26);
 
   const split = headlines.map(head => {
     const sepIndex = head.search(/[｜|]/);
@@ -247,23 +337,24 @@ export function humanPlanTitle(
     const lefts = split.map(pair => pair[0]);
     const rights = split.map(pair => pair[1]);
     if (new Set(rights).size === 1) {
-      return clipText(`${rights[0]}（${lefts[0]} 等）`, 28);
+      return clipText(`${rights[0]}（${lefts[0]} 等）`, maxLength ?? 28);
     }
     if (new Set(lefts).size === 1) {
-      return clipText(`${lefts[0]}｜${rights[0]} 等`, 28);
+      return clipText(`${lefts[0]}｜${rights[0]} 等`, maxLength ?? 28);
     }
     const joined = lefts.slice(0, 3).join("/");
     if (joined.length <= 20) {
-      return clipText(`${joined} 等分析`, 26);
+      return clipText(`${joined} 等分析`, maxLength ?? 26);
     }
   }
-  return clipText(`${headlines[0]} 等`, 26);
+  return clipText(`${headlines[0]} 等`, maxLength ?? 26);
 }
 
 export function summarizePlan(
   plan: CollaborationPlan,
   defaultParentSessionId = "",
   sessionTitles?: Readonly<Record<string, string>>,
+  maxTitleLength?: number,
 ): PlanSummary {
   const tasks: PlanTaskProgressSummary[] = (plan.tasks ?? []).map(task => ({
     id: task.id,
@@ -278,6 +369,8 @@ export function summarizePlan(
     dependsOn: task.dependsOn,
     error: task.error,
     summary: task.summary,
+    requestedModel: task.requestedModel,
+    modelTier: task.modelTier,
   }));
   const taskTones = tasks.map(task => planTaskStatusMeta(task.rawStatus, task.error).tone);
   const cancelled = taskTones.filter(tone => tone === "cancelled").length;
@@ -304,7 +397,8 @@ export function summarizePlan(
 
   return {
     id: plan.id,
-    label: humanPlanTitle(plan, sessionTitles),
+    createdAt: plan.createdAt,
+    label: humanPlanTitle(plan, sessionTitles, maxTitleLength),
     parentSessionId: plan.parentSessionId || defaultParentSessionId,
     state,
     rawStatus: plan.status,
@@ -390,22 +484,129 @@ function resolveSessionNodeId(clusterById: ReadonlyMap<string, TopologySessionCl
   return null;
 }
 
+function executionStatus(row: ResearchExecution, stale: boolean): TopologyStatus {
+  if (stale && row.source === "observation") return "stale";
+  const status = row.status.toLowerCase();
+  if (ACTIVE_STATUSES.has(status)) return "active";
+  if (QUEUED_STATUSES.has(status)) return "queued";
+  if (FAILED_STATUSES.has(status) || BLOCKED_STATUSES.has(status)) return "failed";
+  if (status === "cancelled" || status === "canceled") return "cancelled";
+  return ENDED_STATUSES.has(status) ? "done" : "idle";
+}
+
+function dispatchStatus(task: PlanTaskProgressSummary): TopologyStatus {
+  switch (planTaskStatusMeta(task.rawStatus, task.error).tone) {
+    case "completed": return "done";
+    case "cancelled": return "cancelled";
+    case "blocked":
+    case "failed": return "failed";
+    case "queued": return "queued";
+    case "in_progress": return task.rawStatus === "recovery-required" ? "idle" : "active";
+  }
+}
+
+function itemStage(item: TopologyItemData): string | undefined {
+  switch (item.kind) {
+    case "session": return item.planTask?.stage ?? item.cluster.sessionExec.stage;
+    case "plan-task": return item.task.stage;
+    case "subagent-role": return item.group.latest.stage;
+    case "subagent-run": return item.execution.stage;
+  }
+}
+
+function itemAgent(item: TopologyItemData, captainId: string | null, stale: boolean, routerStatus: TopologyStatus): Omit<TopologyStepAgent, "rawRole"> {
+  const { id } = item;
+  switch (item.kind) {
+    case "router": return { id, label: "旁观路由", role: "旁观路由", status: routerStatus };
+    case "session": {
+      const row = item.cluster.sessionExec;
+      const status = executionStatus(row, stale);
+      return { id, label: item.cluster.title,
+        role: id === captainId ? "主控" : readableLabel(item.planTask?.role ?? item.cluster.assignedRole ?? row.role ?? item.cluster.roleObj.name) || "协作智能体",
+        status: item.planTask ? dispatchStatus(item.planTask) : status,
+        modelTier: item.planTask?.modelTier ?? row.modelTier };
+    }
+    case "plan": return { id, label: item.plan.label, role: "执行计划", status: item.plan.blocked + item.plan.failed > 0 && item.plan.state === "ended"
+      ? "failed" : item.plan.isCancelled ? "cancelled" : item.plan.state === "ended" ? "done" : item.plan.state === "queued" ? "queued" : "active" };
+    case "plan-awaiting": return { id, label: "等待执行计划", role: "执行计划", status: "idle" };
+    case "plan-task": return { id, label: cleanTaskHeadline(item.task) || item.task.role, role: item.task.role,
+      status: dispatchStatus(item.task), modelTier: item.task.modelTier };
+    case "subagent-role": return { id, label: item.group.roleName, role: item.group.roleName,
+      status: item.group.executions.some(row => executionStatus(row, stale) === "active") ? "active" : executionStatus(item.group.latest, stale),
+      modelTier: item.group.latest.modelTier };
+    case "subagent-run": return { id, label: item.group.roleName, role: item.group.roleName,
+      status: executionStatus(item.execution, stale), modelTier: item.execution.modelTier };
+    case "subagent-empty": return { id, label: "暂无子代理", role: "子代理", status: "idle" };
+  }
+}
+
+function routerDecisions(
+  plans: ReadonlyArray<CollaborationPlan>,
+  routerState?: ResearchRouterState | null,
+): CollaborationRouterDecision[] {
+  const decisions = new Map<string, CollaborationRouterDecision>();
+  for (const plan of plans) {
+    if (plan.routerDecision?.decisionId) decisions.set(plan.routerDecision.decisionId, plan.routerDecision);
+  }
+  for (const decision of [...(routerState?.recentDecisions ?? []), routerState?.latestDecision]) {
+    if (decision?.decisionId) decisions.set(decision.decisionId, decision);
+  }
+  return [...decisions.values()].sort((a, b) => Date.parse(b.decidedAt) - Date.parse(a.decidedAt));
+}
+
+function aggregateTopologyCommunications(
+  communications: readonly CollaborationCommunicationItem[],
+  resolveEndpoint: (sessionId: string, planId?: string | null, taskId?: string | null) => string | null,
+): TopologyCommunicationEdge[] {
+  const edges = new Map<string, TopologyCommunicationEdge>();
+  const seen = new Set<string>();
+  const sorted = [...communications].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  for (const message of sorted) {
+    const crossPlan = message.edgeKind === "cross-plan-peer" || message.crossPlan === true;
+    if (seen.has(message.id) || message.edgeKind === "parent-child" || (!crossPlan && message.edgeKind !== "peer")) continue;
+    const from = resolveEndpoint(message.from, message.sourcePlanId, message.sourceTaskId);
+    const to = resolveEndpoint(message.to, message.targetPlanId, message.targetTaskId);
+    if (!from || !to || from === to) continue;
+    seen.add(message.id);
+    const [fromNodeId, toNodeId] = [from, to].sort();
+    const id = JSON.stringify([fromNodeId, toNodeId]);
+    const edge = edges.get(id) ?? { id, fromNodeId, toNodeId, count: 0, crossPlan, latestIntent: null, latestSummary: "", messageIds: [] };
+    edge.count += 1;
+    edge.crossPlan ||= crossPlan;
+    edge.latestIntent = message.intent ?? null;
+    edge.latestSummary = message.summary;
+    edge.messageIds.push(message.id);
+    edges.set(id, edge);
+  }
+  return [...edges.values()];
+}
+
 export function buildTopologyGraph(params: {
   clusters: ReadonlyArray<TopologySessionCluster>;
   relations: ReadonlyArray<ResearchWorkbenchRelation>;
   plans?: ReadonlyArray<CollaborationPlan>;
+  routerState?: ResearchRouterState | null;
+  communications?: readonly CollaborationCommunicationItem[];
   mainSessionId?: string | null;
+  stale?: boolean;
   showPlanGate?: boolean;
+  projectFolder?: string;
+  roleLabel?: (role: string) => string;
   collapsedPlanIds: ReadonlySet<string>;
   expandedSessionIds: ReadonlySet<string>;
   expandedRoleKeys: ReadonlySet<string>;
-}): { items: TopologyItem[]; dependencyEdges: TopologyDependencyEdge[] } {
+}) {
   const {
     clusters,
     relations,
     plans = [],
+    routerState,
+    communications = [],
     mainSessionId,
+    stale = false,
     showPlanGate = false,
+    projectFolder,
+    roleLabel,
     collapsedPlanIds,
     expandedSessionIds,
     expandedRoleKeys,
@@ -455,25 +656,11 @@ export function buildTopologyGraph(params: {
     }
   }
 
-  // Filter out sessions whose parent Plan is currently collapsed.
-  const isAncestorCollapsed = (execId: string): boolean => {
-    const seen = new Set<string>();
-    let cur: string | undefined = execId;
-    while (cur && !seen.has(cur)) {
-      seen.add(cur);
-      const planNodeId = sessionToPlanNodeId.get(cur);
-      if (planNodeId && collapsedPlanIds.has(planNodeId.slice(5))) return true;
-      cur = sessionParents.get(cur);
-    }
-    return false;
-  };
-
-  const items: TopologyItem[] = [];
+  const items: TopologyItemData[] = [];
   const emittedNodeIds = new Set<string>();
 
   for (const cluster of clusters) {
     const execId = cluster.sessionExec.id;
-    if (isAncestorCollapsed(execId)) continue;
     const planParentNode = sessionToPlanNodeId.get(execId);
     const parentId = planParentNode ?? sessionParents.get(execId) ?? null;
     items.push({
@@ -484,6 +671,11 @@ export function buildTopologyGraph(params: {
       planTask: sessionToTaskSummary.get(execId),
     });
     emittedNodeIds.add(execId);
+  }
+
+  if (captainId) {
+    items.push({ kind: "router", id: "router-hub", parentId: captainId });
+    emittedNodeIds.add("router-hub");
   }
 
   // Emit L1 Plan nodes attached to their parent session (typically Main Agent / L0).
@@ -511,13 +703,14 @@ export function buildTopologyGraph(params: {
     emittedNodeIds.add(awaitingId);
   }
 
-  // Emit L2 synthetic Multi-Agent nodes for plan tasks without loaded session clusters when the Plan is expanded.
+  // Keep collapsed work in the step counts and filter its geometry separately.
   const dependencyEdges: TopologyDependencyEdge[] = [];
+  const targetByItem = new Map<string, { key: string; decisionId?: string }>();
   for (const { rawPlan, summary, planNodeId } of emittedPlans) {
-    if (collapsedPlanIds.has(rawPlan.id)) continue;
     rawPlan.tasks.forEach((rawTask, index) => {
       const taskSummary = summary.tasks[index]!;
-      const mappedId = taskNodeIdByPlanAndTask.get(`${rawPlan.id}\0${rawTask.id}`);
+      const key = `${rawPlan.id}\0${rawTask.id}`;
+      const mappedId = taskNodeIdByPlanAndTask.get(key);
       if (!mappedId) return;
       if (!emittedNodeIds.has(mappedId) && mappedId.startsWith("plan-task:")) {
         items.push({
@@ -530,9 +723,10 @@ export function buildTopologyGraph(params: {
         });
         emittedNodeIds.add(mappedId);
       }
+      targetByItem.set(mappedId, { key, decisionId: rawPlan.routerDecision?.decisionId });
       for (const depTaskId of rawTask.dependsOn ?? []) {
         const depNodeId = taskNodeIdByPlanAndTask.get(`${rawPlan.id}\0${depTaskId}`);
-        if (depNodeId && emittedNodeIds.has(depNodeId) && emittedNodeIds.has(mappedId) && depNodeId !== mappedId) {
+        if (depNodeId && depNodeId !== mappedId) {
           dependencyEdges.push({ id: `dep:${rawPlan.id}:${depTaskId}->${rawTask.id}`, fromId: depNodeId, toId: mappedId });
         }
       }
@@ -542,8 +736,9 @@ export function buildTopologyGraph(params: {
   // Inline L3 Subagent Roles and L4 Repeated Runs inside the main topology tree (never replaces canvas!).
   for (const cluster of clusters) {
     const sessionExecId = cluster.sessionExec.id;
-    if (!emittedNodeIds.has(sessionExecId) || !expandedSessionIds.has(sessionExecId)) continue;
+    if (!emittedNodeIds.has(sessionExecId)) continue;
     if (cluster.childRoleGroups.length === 0) {
+      if (!expandedSessionIds.has(sessionExecId)) continue;
       const emptyId = `subagent-empty:${sessionExecId}`;
       items.push({ kind: "subagent-empty", id: emptyId, parentId: sessionExecId, cluster });
       emittedNodeIds.add(emptyId);
@@ -580,156 +775,130 @@ export function buildTopologyGraph(params: {
     }
   }
 
-  return { items, dependencyEdges };
-}
-
-function nodeDimensions(item: TopologyItem): { width: number; height: number } {
-  switch (item.kind) {
-    case "session": {
-      if (item.cluster.isCaptain) return { width: 264, height: 118 };
-      const taskTone = item.planTask ? planTaskStatusMeta(item.planTask.rawStatus, item.planTask.error).tone : null;
-      const hasAlertOrDuty =
-        Boolean(item.cluster.workflowDuty) ||
-        Boolean(
-          (taskTone === "blocked" || taskTone === "failed") &&
-            (item.planTask?.error || item.planTask?.summary),
-        );
-      return hasAlertOrDuty ? { width: 240, height: 122 } : { width: 240, height: 106 };
-    }
-    case "plan":
-      return { width: 256, height: 80 };
-    case "plan-awaiting":
-      return { width: 228, height: 72 };
-    case "plan-task":
-      return { width: 234, height: 92 };
-    case "subagent-role":
-      return { width: 220, height: 92 };
-    case "subagent-empty":
-      return { width: 210, height: 72 };
-    case "subagent-run":
-      return { width: 216, height: 80 };
+  const decisions = routerDecisions(plans, routerState);
+  const latestDecision = decisions[0] ?? null;
+  const providerChannel = latestDecision?.providerChannel ?? routerState?.activeChannel ?? null;
+  const byId = new Map(items.map(item => [item.id, item]));
+  const prerequisites = new Map<string, string[]>();
+  for (const edge of dependencyEdges) {
+    if (!byId.has(edge.fromId)) continue;
+    const ids = prerequisites.get(edge.toId) ?? [];
+    ids.push(edge.fromId);
+    prerequisites.set(edge.toId, ids);
   }
+
+  const presentStages = new Set(items.map(itemStage));
+  const stageSteps = new Map<string, number>(RESEARCH_STAGE_IDS.filter(stage => presentStages.has(stage)).map((stage, i) => [stage, i + 1]));
+  const stepIndices = new Map<string, number>();
+  const visiting = new Set<string>();
+  const stepIndexOf = (item: TopologyItemData): number => {
+    if (item.id === captainId) return 0;
+    const saved = stepIndices.get(item.id);
+    if (saved !== undefined) return saved;
+    if (visiting.has(item.id)) return 1;
+    visiting.add(item.id);
+    const parent = item.parentId ? byId.get(item.parentId) : undefined;
+    const parentStep = parent ? stepIndexOf(parent) : 0;
+    const inheritStep = parent?.kind === "plan" || item.kind === "subagent-run";
+    const dependencies = prerequisites.get(item.id) ?? [];
+    const step = Math.max(1, stageSteps.get(itemStage(item) ?? "") ?? 1, parentStep + (inheritStep ? 0 : 1),
+      ...dependencies.map(id => stepIndexOf(byId.get(id)!) + 1));
+    visiting.delete(item.id);
+    stepIndices.set(item.id, step);
+    return step;
+  };
+
+  const hiddenItems = new Map<string, boolean>();
+  const isHidden = (item: TopologyItemData): boolean => {
+    const known = hiddenItems.get(item.id);
+    if (known !== undefined) return known;
+    hiddenItems.set(item.id, false);
+    const parent = item.parentId ? byId.get(item.parentId) : undefined;
+    const hidden = (item.kind === "subagent-role" && !expandedSessionIds.has(item.sessionId))
+      || (parent?.kind === "plan" && collapsedPlanIds.has(parent.rawPlan.id))
+      || Boolean(parent && isHidden(parent));
+    hiddenItems.set(item.id, hidden);
+    return hidden;
+  };
+
+  const routerStatus = latestDecision ? "done" : "idle";
+  const topologyItems: TopologyItem[] = items.map(item => {
+    const stepIndex = item.kind === "router" ? null : stepIndexOf(item);
+    const stepLabel = stepIndex === null ? "旁观路由" : stepIndex === 0 ? "主控" : `步骤 ${stepIndex}`;
+    const stage = itemStage(item);
+    const agent = itemAgent(item, captainId, stale, routerStatus);
+    const rawRole = agent.role;
+    const role = researchRoleLabel(rawRole, roleLabel) || rawRole;
+    const label = agent.label === rawRole ? role : agent.label;
+    return { ...item, stepIndex, stepLabel, stageLabel: (stage && (STAGE_LABELS[stage] ?? readableLabel(stage))) || stepLabel,
+      agent: { ...agent, role, rawRole, label: item.kind === "subagent-run" ? `${label} · 第 ${item.roundIndex} 次` : label },
+      hidden: isHidden(item) };
+  });
+  const taskItems = topologyItems.filter(item => item.kind === "plan-task" || (item.kind === "session" && item.id !== captainId));
+  const taskTitles = stripCommonTaskPrefix(taskItems.map(item => item.agent.label), projectFolder);
+  for (const item of taskItems) item.compactTitle = taskTitles.get(item.agent.label);
+
+  const stepSummaries = new Map<number, TopologyStep>();
+  for (const { kind, stepIndex, stepLabel, agent } of topologyItems) {
+    if (stepIndex === null) continue;
+    const step = stepSummaries.get(stepIndex) ?? { index: stepIndex, label: stepLabel,
+      activeCount: 0, queuedCount: 0, doneCount: 0, failedCount: 0, agents: [] };
+    if (kind !== "plan" && kind !== "plan-awaiting" && kind !== "subagent-empty" && kind !== "subagent-run") {
+      step.agents.push(agent);
+      if (agent.status === "active") step.activeCount += 1;
+      if (agent.status === "queued") step.queuedCount += 1;
+      if (agent.status === "done") step.doneCount += 1;
+      if (agent.status === "failed") step.failedCount += 1;
+    }
+    stepSummaries.set(stepIndex, step);
+  }
+
+  const decisionRank = new Map(decisions.map((decision, index) => [decision.decisionId, index]));
+  const targetRank = (target: TopologyDispatchTarget) => decisionRank.get(target.decisionId ?? "") ?? decisions.length;
+  const targets = topologyItems.flatMap((item): TopologyDispatchTarget[] => {
+    const link = targetByItem.get(item.id);
+    if (item.id === captainId || !captainId) return [];
+    if (link) return [{ id: item.id, ...link, status: item.agent.status }];
+    if (item.parentId === captainId && item.kind === "subagent-role") {
+      const rootSessionId = clusterById.get(captainId)?.sessionExec.sessionId;
+      const { latest } = item.group;
+      const decision = decisions.find(row => row.sessionId === rootSessionId && latest.startedAt
+        && row.decidedAt <= latest.startedAt && (row.route === "subagent_fanout" || row.route === "subagent_parallel")
+        && row.suggestedUnits?.some(unit => unit.channel !== "multi_agent" && unit.role === item.group.roleName));
+      return [{ id: item.id, key: `${item.id}:${latest.id}`, decisionId: decision?.decisionId, status: item.agent.status }];
+    }
+    if (item.parentId === captainId && item.kind === "session") {
+      return [{ id: item.id, key: item.id, status: item.agent.status }];
+    }
+    return [];
+  }).sort((a, b) => targetRank(a) - targetRank(b));
+  const routerInfo: TopologyRouterInfo | null = captainId ? {
+    activeModel: latestDecision?.routerModelObserved ?? routerState?.policyModels?.find(model => model.channel === providerChannel)?.id ?? null,
+    providerChannel,
+    fallbackChain: ["OC", "Sqface", "官方"],
+    fallbackUsed: latestDecision?.fallbackUsed ?? false,
+    attempts: latestDecision?.attempts ?? [],
+    latestDecision,
+    recentDecisions: decisions,
+    dispatchedTargetIds: targets.map(target => target.id),
+    targets,
+  } : null;
+  const commEdges = aggregateTopologyCommunications(communications, (sessionId, planId, taskId) =>
+    (planId && taskId && taskNodeIdByPlanAndTask.get(`${planId}\0${taskId}`))
+    || resolveSessionNodeId(clusterById, sessionId));
+
+  return { items: topologyItems, dependencyEdges, routerInfo, commEdges,
+    steps: [...stepSummaries.values()].sort((a, b) => a.index - b.index) };
 }
 
+// Keep the original export for callers outside the canvas.
 export function layoutTopologyTree(
   items: ReadonlyArray<TopologyItem>,
   dependencyEdges: ReadonlyArray<TopologyDependencyEdge>,
-  viewportWidth = 960,
-  targetWidth = viewportWidth,
+  _viewportWidth?: number,
+  _targetWidth?: number,
 ): TopologyScene {
-  const byId = new Map(items.map(item => [item.id, item]));
-  const childrenMap = new Map<string, TopologyItem[]>();
-  const roots: TopologyItem[] = [];
-
-  for (const item of items) {
-    if (item.parentId && byId.has(item.parentId)) {
-      const list = childrenMap.get(item.parentId) ?? [];
-      list.push(item);
-      childrenMap.set(item.parentId, list);
-    } else {
-      roots.push(item);
-    }
-  }
-
-  const margin = 20;
-  const colGap = 18;
-  const rowGap = 20;
-  const maxContentWidth = Number.isFinite(targetWidth) ? Math.max(256, targetWidth - margin * 2) : 960;
-
-  interface PlacedSubtree {
-    width: number;
-    height: number;
-    nodes: PositionedTopologyNode[];
-  }
-
-  const layoutSubtree = (item: TopologyItem, depth: number): PlacedSubtree => {
-    const dim = nodeDimensions(item);
-    const directChildren = childrenMap.get(item.id) ?? [];
-    if (directChildren.length === 0) {
-      return {
-        width: dim.width,
-        height: dim.height,
-        nodes: [{ id: item.id, parentId: item.parentId, depth, x: 0, y: 0, width: dim.width, height: dim.height, item }],
-      };
-    }
-
-    const childSubtrees = directChildren.map(child => layoutSubtree(child, depth + 1));
-    // Pack subtrees into collision-free rows fitting targetWidth while keeping wide fan-outs readable.
-    const rows: Array<{ entries: PlacedSubtree[]; rowHeight: number; rowWidth: number }> = [];
-    let currentRow: PlacedSubtree[] = [];
-    let currentWidth = 0;
-    let currentHeight = 0;
-
-    for (const sub of childSubtrees) {
-      const nextWidth = currentRow.length === 0 ? sub.width : currentWidth + colGap + sub.width;
-      if (currentRow.length > 0 && nextWidth > maxContentWidth) {
-        rows.push({ entries: currentRow, rowWidth: currentWidth, rowHeight: currentHeight });
-        currentRow = [sub];
-        currentWidth = sub.width;
-        currentHeight = sub.height;
-      } else {
-        currentRow.push(sub);
-        currentWidth = nextWidth;
-        currentHeight = Math.max(currentHeight, sub.height);
-      }
-    }
-    if (currentRow.length > 0) {
-      rows.push({ entries: currentRow, rowWidth: currentWidth, rowHeight: currentHeight });
-    }
-
-    const childrenBlockWidth = Math.max(...rows.map(row => row.rowWidth), dim.width);
-    const totalWidth = Math.max(dim.width, childrenBlockWidth);
-    const rootX = Math.round((totalWidth - dim.width) / 2);
-
-    const nodes: PositionedTopologyNode[] = [
-      { id: item.id, parentId: item.parentId, depth, x: rootX, y: 0, width: dim.width, height: dim.height, item },
-    ];
-
-    let cursorY = dim.height + rowGap + (directChildren.length > 1 ? 14 : 6);
-    for (const row of rows) {
-      let cursorX = Math.round((totalWidth - row.rowWidth) / 2);
-      for (const sub of row.entries) {
-        for (const n of sub.nodes) {
-          nodes.push({
-            ...n,
-            x: n.x + cursorX,
-            y: n.y + cursorY,
-          });
-        }
-        cursorX += sub.width + colGap;
-      }
-      cursorY += row.rowHeight + rowGap;
-    }
-
-    const totalHeight = cursorY - rowGap;
-    return { width: totalWidth, height: totalHeight, nodes };
-  };
-
-  if (roots.length === 0) {
-    return { width: Math.max(viewportWidth, 320), height: 220, nodes: [], edges: [] };
-  }
-
-  const placedRoots = roots.map(root => layoutSubtree(root, 0));
-  const positioned: PositionedTopologyNode[] = [];
-  let cursorY = margin;
-  let maxRight = 0;
-
-  for (const subtree of placedRoots) {
-    const startX = Math.max(margin, Number.isFinite(viewportWidth) ? Math.round((Math.max(viewportWidth, subtree.width + margin * 2) - subtree.width) / 2) : margin);
-    for (const n of subtree.nodes) {
-      const shiftedX = n.x + startX;
-      const shiftedY = n.y + cursorY;
-      positioned.push({ ...n, x: shiftedX, y: shiftedY });
-      maxRight = Math.max(maxRight, shiftedX + n.width);
-    }
-    cursorY += subtree.height + rowGap + 12;
-  }
-
-  const width = Math.max(Math.ceil(maxRight + margin), Number.isFinite(viewportWidth) ? Math.round(viewportWidth) : 320);
-  const height = Math.max(220, Math.ceil(cursorY - rowGap - 12 + margin));
-  const nodeIds = new Set(positioned.map(n => n.id));
-  const edges = dependencyEdges.filter(edge => nodeIds.has(edge.fromId) && nodeIds.has(edge.toId));
-  return { width, height, nodes: positioned, edges };
+  return layoutStagedTopology(items, dependencyEdges);
 }
 
 export function topologySceneSize(scene: Pick<TopologyScene, "width" | "height">): CanvasSize {

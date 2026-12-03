@@ -10,7 +10,8 @@ import {
   type TopologySessionCluster,
 } from "../research-plan-topology.js";
 import type { CollaborationPlan } from "../use-research-collaboration.js";
-import { isOpaqueSessionId } from "../research-agent-labels.js";
+import { fitGraph, layoutStagedTopology, zoomGraphAt } from "../research-agent-canvas-layout.js";
+import { isOpaqueSessionId, researchRoleLabel, stripCommonTaskPrefix } from "../research-agent-labels.js";
 
 function cluster(id: string, isCaptain = false, parentId?: string): TopologySessionCluster {
   const sessionId = `s-${id}`;
@@ -45,6 +46,177 @@ function cluster(id: string, isCaptain = false, parentId?: string): TopologySess
 }
 
 describe("research-plan-topology", () => {
+  it("shortens shared task prefixes across separators while keeping unrelated titles", () => {
+    const titles = [
+      "Na掺杂空位 | 显式占位方法查新",
+      "Na掺杂空位 | Ti 132 条有向端点核对",
+      "Na掺杂空位｜BVPA 与 BVSE 占位证据",
+      "Na掺杂空位：固定绕行路径实算",
+      "Na掺杂空位: 复核数值",
+      "Na掺杂空位—整理结果",
+      "Na掺杂空位 - 核对证据",
+      "孤立前缀：独立任务",
+      "Na掺杂空位 | ",
+      "实验设计",
+    ];
+    expect([...stripCommonTaskPrefix(titles).values()]).toEqual([
+      "显式占位方法查新", "Ti 132 条有向端点核对", "BVPA 与 BVSE 占位证据",
+      "固定绕行路径实算", "复核数值", "整理结果", "核对证据", ...titles.slice(-3),
+    ]);
+    expect(stripCommonTaskPrefix([titles[0]!, titles[0]!]).get(titles[0]!)).toBe(titles[0]);
+  });
+
+  it("recognizes the project folder as a task prefix with or without a separator", () => {
+    const titles = ["4-掺杂造空位 固定绕行路径实算", "4-掺杂造空位｜核对端点", "4-掺杂造空位复核数值", "结果汇总"];
+    expect([...stripCommonTaskPrefix(titles, "4-掺杂造空位").values()]).toEqual([
+      "固定绕行路径实算", "核对端点", "复核数值", "结果汇总",
+    ]);
+    expect(stripCommonTaskPrefix(["Labelling data"], "Lab").get("Labelling data")).toBe("Labelling data");
+  });
+
+  it("normalizes known role ids and aliases while preserving other role labels", () => {
+    const roles = {
+      literature: "文献调研", "research-literature": "文献调研",
+      numerics: "数值计算", "research-numerics": "数值计算",
+      theory: "理论推导", "research-theory": "理论推导",
+      critic: "对抗评审", "research-critic": "对抗评审",
+      validation: "数据验证", design: "方案设计", reviewer: "代码审查",
+      worker: "执行器", scout: "快速侦察", researcher: "资料调研",
+      "hpc-mail-courier": "HPC 邮件", "evidence-auditor": "证据审计", "research-coordinator": "主控协调",
+      "评审员": "评审员", "custom-role": "custom-role",
+    };
+    for (const [role, label] of Object.entries(roles)) expect(researchRoleLabel(role)).toBe(label);
+    expect(researchRoleLabel(" Research-Numerics ")).toBe("数值计算");
+  });
+
+  it("lets oversized scenes fit below 28% without further zooming out", () => {
+    const fitted = fitGraph({ width: 2400, height: 960 }, { width: 480, height: 400 });
+    expect(fitted.scale).toBeLessThan(0.28);
+    const pointer = { x: 240, y: 200 };
+    const view = zoomGraphAt({ x: 0, y: 0, scale: 1 }, pointer, 0.1, fitted.scale);
+    expect(view.scale).toBe(fitted.scale);
+    expect(zoomGraphAt(view, pointer, 0.8, fitted.scale)).toBe(view);
+    expect(zoomGraphAt(view, pointer, 0.8)).toBe(view);
+  });
+
+  it("perches the observer above the lead and builds real steps from DAG depth and stage", () => {
+    const plan: CollaborationPlan = {
+      id: "wave", parentSessionId: "s-main",
+      routerDecision: { decisionId: "r1", decidedAt: "2026-12-03T04:00:00Z", routerModelObserved: "cliproxy/sqface-deepseek-flash",
+        providerChannel: "sqface", route: "research_dispatch", topology: "staged_handoff", reason: "独立复核",
+        fallbackUsed: true, latencyMs: 580 },
+      tasks: [
+        { id: "verify", role: "reviewer", task: "复核初始结果", status: "failed", stage: "2-experiment", dependsOn: ["a"] },
+        ...Array.from({ length: 11 }, (_, i) => ({
+          id: i === 0 ? "a" : `work-${i}`, role: "worker", task: `任务 ${i + 1}`, stage: "2-experiment",
+          status: i === 0 ? "completed" : i === 1 ? "running" : "queued", modelTier: "worker" as const,
+        })),
+        { id: "write", role: "writer", task: "撰写文稿", status: "queued", stage: "5-writing" },
+      ],
+    };
+    const graph = buildTopologyGraph({ clusters: [{ ...cluster("main", true), childSubs: [], childRoleGroups: [] }], plans: [plan], relations: [],
+      collapsedPlanIds: new Set(), expandedSessionIds: new Set(), expandedRoleKeys: new Set() });
+    const scene = layoutStagedTopology(graph.items, graph.dependencyEdges);
+    const main = scene.nodes.find(node => node.id === "session-s-main")!;
+    const hub = scene.nodes.find(node => node.id === "router-hub")!;
+    const first = scene.nodes.find(node => node.id === "plan-task:wave:a")!;
+    const verify = scene.nodes.find(node => node.id === "plan-task:wave:verify")!;
+    expect(hub.item).toMatchObject({ kind: "router", stepIndex: null });
+    expect(hub.x).toBe(main.x);
+    expect(main.y - (hub.y + hub.height)).toBeGreaterThanOrEqual(60);
+    expect(main.x + main.width).toBeLessThan(first.x);
+    expect(first.item).toMatchObject({ stepIndex: 1, stepLabel: "步骤 1", stageLabel: "实验与验证" });
+    expect(verify.item.stepIndex).toBeGreaterThan(first.item.stepIndex);
+    expect(scene.edges).toContainEqual({ id: "dep:wave:a->verify", fromId: first.id, toId: verify.id });
+    expect(graph.routerInfo).toMatchObject({ providerChannel: "sqface", fallbackUsed: true,
+      fallbackChain: ["OC", "Sqface", "官方"], latestDecision: { decisionId: "r1" } });
+    expect(graph.routerInfo?.dispatchedTargetIds).toContain(first.id);
+    expect(graph.steps.map(step => step.label)).toEqual(["主控", "步骤 1", "步骤 2"]);
+    expect(graph.steps[1]).toMatchObject({ index: 1, activeCount: 1, doneCount: 1, queuedCount: 9,
+      agents: expect.arrayContaining([expect.objectContaining({ id: first.id, modelTier: "worker" })]) });
+    const firstStepNodes = scene.nodes.filter(node => node.item.stepIndex === 1);
+    expect(firstStepNodes).toHaveLength(12);
+    expect(new Set(firstStepNodes.map(node => node.x)).size).toBe(2);
+    const box = scene.stepBounds.get(1)!;
+    expect(box.x).toBe(Math.min(...firstStepNodes.map(node => node.x)));
+    expect(firstStepNodes.every(node => node.x >= box.x && node.y >= box.y &&
+      node.x + node.width <= box.x + box.width && node.y + node.height <= box.y + box.height)).toBe(true);
+    expect(scene.width).toBeLessThan(1600);
+    expect(main.height).toBe(156);
+    expect(first.height).toBe(156);
+  });
+
+  it("lays out a 29-node step in four columns without overlaps", () => {
+    const { items, dependencyEdges } = buildTopologyGraph({
+      clusters: [
+        cluster("main", true),
+        ...Array.from({ length: 12 }, (_, i) => cluster(`prepare-${i}`, false, "main")),
+        ...Array.from({ length: 29 }, (_, i) => cluster(`work-${i}`, false, "prepare-0")),
+      ],
+      relations: [],
+      collapsedPlanIds: new Set(),
+      expandedSessionIds: new Set(),
+      expandedRoleKeys: new Set(),
+    });
+    const scene = layoutStagedTopology(items, dependencyEdges);
+    const { nodes } = scene;
+    const firstStep = nodes.filter(node => node.item.stepIndex === 1);
+    const secondStep = nodes.filter(node => node.item.stepIndex === 2);
+
+    expect(firstStep).toHaveLength(12);
+    expect(secondStep).toHaveLength(29);
+    expect(new Set(firstStep.map(node => node.x)).size).toBe(2);
+    expect(new Set(secondStep.map(node => node.x)).size).toBe(4);
+    expect(new Set(secondStep.map(node => node.y)).size).toBe(8);
+    const firstLane = scene.stepBounds.get(1)!;
+    const secondLane = scene.stepBounds.get(2)!;
+    expect(secondLane.y).toBe(firstLane.y);
+    expect(secondLane.x).toBeGreaterThan(firstLane.x + firstLane.width);
+    for (const [i, a] of nodes.entries()) {
+      for (const b of nodes.slice(i + 1)) {
+        const overlaps = a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+        expect(overlaps, `${a.id} overlaps ${b.id}`).toBe(false);
+      }
+    }
+
+    const viewport = { width: 840, height: 520 };
+    const view = fitGraph(scene, viewport);
+    expect(view.scale).toBeLessThan(0.62);
+    expect(view.x + scene.width * view.scale).toBeLessThanOrEqual(viewport.width);
+    expect(view.y + scene.height * view.scale).toBeLessThanOrEqual(viewport.height);
+    const pointer = { x: 260, y: 240 };
+    const zoomed = zoomGraphAt(view, pointer, 1.5);
+    expect((pointer.x - zoomed.x) / zoomed.scale).toBeCloseTo((pointer.x - view.x) / view.scale);
+    expect((pointer.y - zoomed.y) / zoomed.scale).toBeCloseTo((pointer.y - view.y) / view.scale);
+  });
+
+  it("aggregates both directions of peer and cross-plan conversations by exact topology endpoints", () => {
+    const plans: CollaborationPlan[] = ["a", "b"].map(id => ({
+      id, parentSessionId: "s-main",
+      tasks: [{ id: "task", role: "reviewer", task: `复核 ${id}`, status: "queued" }],
+    }));
+    const graph = buildTopologyGraph({
+      clusters: [cluster("main", true), cluster("one"), cluster("two")], plans, relations: [],
+      communications: [
+        { id: "same-a", from: "s-one", to: "s-two", kind: "request", edgeKind: "peer", summary: "等待验证", createdAt: "2026-12-03T04:00:00Z" },
+        { id: "same-b", from: "s-two", to: "s-one", kind: "reply", edgeKind: "peer", intent: "verify", summary: "已复现", createdAt: "2026-12-03T04:01:00Z" },
+        { id: "across", from: "not-loaded-a", to: "not-loaded-b", kind: "decision", edgeKind: "cross-plan-peer", crossPlan: true,
+          sourcePlanId: "a", sourceTaskId: "task", targetPlanId: "b", targetTaskId: "task", intent: "conclusion",
+          summary: "采用同一校验方法", createdAt: "2026-12-03T04:02:00Z" },
+        { id: "parent", from: "s-main", to: "s-one", kind: "result", edgeKind: "parent-child", summary: "汇报", createdAt: "2026-12-03T04:03:00Z" },
+      ],
+      collapsedPlanIds: new Set(), expandedSessionIds: new Set(), expandedRoleKeys: new Set(),
+    });
+    expect(graph.commEdges).toHaveLength(2);
+    expect(graph.commEdges).toContainEqual(expect.objectContaining({
+      fromNodeId: "session-s-one", toNodeId: "session-s-two", count: 2, crossPlan: false, latestIntent: "verify",
+      latestSummary: "已复现", messageIds: ["same-a", "same-b"],
+    }));
+    expect(graph.commEdges).toContainEqual(expect.objectContaining({
+      fromNodeId: "plan-task:a:task", toNodeId: "plan-task:b:task", count: 1, crossPlan: true, messageIds: ["across"],
+    }));
+  });
+
   it("counts cancelled tasks separately and completes the remaining effective work", () => {
     for (const status of ["cancelled", "canceled", "blocked"]) {
       expect(planTaskStatusMeta(status, "research-dispatch-cancelled")).toEqual({
@@ -179,7 +351,7 @@ describe("research-plan-topology", () => {
     ).toBe("Na₄Sn₃F₁₀｜原始轨迹抽核补验");
   });
 
-  it("builds collision-free 4-layer coordinates across L0 Captain -> L1 Plan -> L2 Multi-Agent -> L3 Subagent -> L4 Runs", () => {
+  it("builds collision-free coordinates while keeping the recorded Plan and Subagent hierarchy", () => {
     const clusters = [cluster("main", true), cluster("ma1", false, "main"), cluster("ma2", false, "main")];
     const plans: CollaborationPlan[] = [
       {

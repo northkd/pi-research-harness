@@ -40,6 +40,7 @@ describe("FolderEditorView", () => {
     render(<FolderEditorView cwd="/proj" />);
     // The EditorPane's discoverable rail toggle proves the internal pane mounted.
     expect(screen.getByTestId("tree-toggle")).toBeTruthy();
+    expect(screen.queryByTestId("workspace-tools")).toBeNull();
     // No external code-server iframe.
     expect(document.querySelector("iframe")).toBeNull();
   });

@@ -1,5 +1,8 @@
 /** Stable geometry for the collaboration canvas. No relationships are inferred here. */
+import type { PositionedTopologyNode, TopologyDependencyEdge, TopologyItem, TopologyScene } from "./research-plan-topology.js";
+
 export interface CanvasNode { id: string; x: number; y: number; width: number; height: number }
+export type CanvasBounds = Omit<CanvasNode, "id">;
 export interface CanvasSessionNode extends CanvasNode { parentId: string | null; depth: number; gridCol?: number; gridRow?: number }
 export interface CanvasSize { width: number; height: number }
 export interface CanvasView { x: number; y: number; scale: number }
@@ -7,7 +10,10 @@ export interface CanvasPoint { x: number; y: number }
 
 const MARGIN = 24;
 const SESSION_WIDTH = 252;
-const SESSION_HEIGHT = 112;
+const SESSION_HEIGHT = 156;
+const TASK_HEIGHT = 156;
+const PLAN_HEIGHT = 106;
+const OBSERVER_GAP = 74;
 const ROLE_WIDTH = 244;
 const ROLE_HEIGHT = 108;
 const COLUMN_GAP = 20;
@@ -15,8 +21,104 @@ const ROW_GAP = 14;
 const GRID_ROW_GAP = 18;
 const GRID_COL_GAP = 20;
 const LEVEL_GAP = 48;
-export const MIN_CANVAS_SCALE = 0.08;
+const MIN_FIT_SCALE = 0.08;
+export const MIN_CANVAS_SCALE = 0.28;
 export const MAX_CANVAS_SCALE = 2;
+
+function topologyNodeSize(item: TopologyItem): CanvasSize {
+  switch (item.kind) {
+    case "router": return { width: 270, height: 120 };
+    case "session": return { width: 238, height: SESSION_HEIGHT };
+    case "plan": return { width: 232, height: PLAN_HEIGHT };
+    case "plan-awaiting": return { width: 220, height: 92 };
+    case "subagent-empty": return { width: 220, height: 76 };
+    case "plan-task": return { width: 220, height: TASK_HEIGHT };
+    case "subagent-role": return { width: 220, height: 144 };
+    case "subagent-run": return { width: 216, height: 140 };
+  }
+}
+
+export function canvasBounds(nodes: readonly CanvasBounds[]): CanvasBounds | undefined {
+  if (nodes.length === 0) return undefined;
+  const x = Math.min(...nodes.map(node => node.x));
+  const y = Math.min(...nodes.map(node => node.y));
+  return {
+    x, y,
+    width: Math.max(...nodes.map(node => node.x + node.width)) - x,
+    height: Math.max(...nodes.map(node => node.y + node.height)) - y,
+  };
+}
+
+export function layoutStagedTopology(
+  items: readonly TopologyItem[],
+  dependencyEdges: readonly TopologyDependencyEdge[],
+): TopologyScene {
+  const groups = new Map<number, TopologyItem[]>();
+  const byId = new Map(items.map(item => [item.id, item]));
+  const observer = items.find(item => item.kind === "router" && !item.hidden);
+  for (const item of items) {
+    if (item.hidden || item.stepIndex === null) continue;
+    const group = groups.get(item.stepIndex) ?? [];
+    group.push(item);
+    groups.set(item.stepIndex, group);
+  }
+
+  const stepGap = 48;
+  const innerGap = 18;
+  const rowGap = 22;
+  const nodes: PositionedTopologyNode[] = [];
+  const stepBounds = new Map<number, CanvasBounds>();
+  let x = MARGIN;
+  let railY = MARGIN + 16;
+  if (observer) {
+    const size = topologyNodeSize(observer);
+    nodes.push({ id: observer.id, item: observer, parentId: observer.parentId, depth: 1, x: MARGIN, y: MARGIN, ...size });
+    railY = MARGIN + size.height + OBSERVER_GAP;
+  }
+  for (const [step, group] of [...groups].sort(([a], [b]) => a - b)) {
+    const dimensions = group.map(topologyNodeSize);
+    const columns = group.length > 16 ? 4 : group.length > 12 ? 3 : group.length > 3 ? 2 : 1;
+    const columnWidth = Math.max(...dimensions.map(size => size.width));
+    const width = columns * columnWidth + (columns - 1) * innerGap;
+    const stepNodes: PositionedTopologyNode[] = [];
+    let rowY = railY;
+    for (let i = 0; i < group.length; i += columns) {
+      const row = group.slice(i, i + columns);
+      row.forEach((item, col) => {
+        const seen = new Set([item.id]);
+        let parentId = item.parentId;
+        let depth = 0;
+        while (parentId && byId.has(parentId) && !seen.has(parentId)) {
+          depth += 1;
+          seen.add(parentId);
+          parentId = byId.get(parentId)!.parentId;
+        }
+        stepNodes.push({ id: item.id, item, parentId: item.parentId, depth,
+          x: x + col * (columnWidth + innerGap), y: rowY, ...dimensions[i + col]! });
+      });
+      rowY += Math.max(...dimensions.slice(i, i + columns).map(size => size.height)) + rowGap;
+    }
+    const bounds = canvasBounds(stepNodes)!;
+    stepBounds.set(step, bounds);
+    nodes.push(...stepNodes);
+    x += width + stepGap;
+  }
+
+  const bounds = canvasBounds(nodes);
+  const visibleIds = new Set(nodes.map(node => node.id));
+  return {
+    width: bounds ? Math.max(320, bounds.x + bounds.width + MARGIN) : 320,
+    height: bounds ? Math.max(220, bounds.y + bounds.height + MARGIN) : 220,
+    nodes,
+    edges: dependencyEdges.filter(edge => visibleIds.has(edge.fromId) && visibleIds.has(edge.toId)),
+    stepBounds,
+  };
+}
+
+export function fitGraphBounds(bounds: CanvasBounds, viewport: CanvasSize, padding = 24): CanvasView {
+  const view = fitGraph(bounds, viewport, padding);
+  return { ...view, x: view.x - bounds.x * view.scale, y: view.y - bounds.y * view.scale };
+}
 
 /** Resolve only unambiguous, recorded creation edges. Handoffs are not ancestry. */
 export function resolveSessionParents(ids: string[], relations: ReadonlyArray<{ fromExecutionId: string; toExecutionId: string; kind: string }>): Map<string, string> {
@@ -236,7 +338,7 @@ export function layoutFocusedSession(parentId: string, roleIds: string[], viewpo
 
 export function fitGraph(scene: CanvasSize, viewport: CanvasSize, padding = 28): CanvasView {
   const width = Math.max(1, viewport.width), height = Math.max(1, viewport.height);
-  const scale = Math.min(1.1, Math.max(MIN_CANVAS_SCALE, Math.min(
+  const scale = Math.min(1.1, Math.max(MIN_FIT_SCALE, Math.min(
     Math.max(1, width - padding * 2) / Math.max(1, scene.width),
     Math.max(1, height - padding * 2) / Math.max(1, scene.height),
   )));
@@ -244,8 +346,9 @@ export function fitGraph(scene: CanvasSize, viewport: CanvasSize, padding = 28):
 }
 
 /** Zoom about the pointer, preserving the same world point under it. */
-export function zoomGraphAt(view: CanvasView, point: CanvasPoint, factor: number): CanvasView {
-  const scale = Math.min(MAX_CANVAS_SCALE, Math.max(MIN_CANVAS_SCALE, view.scale * factor));
+export function zoomGraphAt(view: CanvasView, point: CanvasPoint, factor: number, minScale = MIN_CANVAS_SCALE): CanvasView {
+  const scale = Math.min(MAX_CANVAS_SCALE, Math.max(Math.min(view.scale, minScale), view.scale * factor));
+  if (scale === view.scale) return view;
   const ratio = scale / view.scale;
   return { scale, x: point.x - (point.x - view.x) * ratio, y: point.y - (point.y - view.y) * ratio };
 }

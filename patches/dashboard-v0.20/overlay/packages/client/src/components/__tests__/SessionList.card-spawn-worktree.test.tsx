@@ -92,7 +92,7 @@ function makeSession(over: Partial<DashboardSession> = {}): DashboardSession {
 
 /** Open the (single) card's session actions menu — the +Worktree action is a menu item. */
 function openCardMenu() {
-  fireEvent.click(screen.getByTestId("session-actions-trigger-s1"));
+  fireEvent.contextMenu(screen.getByTestId("session-card-desktop"));
 }
 
 function renderList(session: DashboardSession, gitWorktreeEnabled = true) {
@@ -186,20 +186,23 @@ describe("SessionList — +Worktree isGitRepo gate (gate-session-worktree-button
     expect(screen.getByTestId("session-card-spawn-worktree")).toBeTruthy();
   });
 
-  // Folder-header button (`folder-spawn-worktree-btn`).
-  it("folder-header +Worktree ABSENT when the only session is isGitRepo === false", () => {
+  // Folder-header button (`folder-menu-item-new-worktree`).
+  it("folder-menu +Worktree ABSENT when the only session is isGitRepo === false", () => {
     renderList(makeSession({ isGitRepo: false }));
-    expect(screen.queryByTestId("folder-spawn-worktree-btn")).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId("folder-home-row-/project/foo"));
+    expect(screen.queryByTestId("folder-menu-item-new-worktree")).toBeNull();
   });
 
-  it("folder-header +Worktree PRESENT when isGitRepo === true", () => {
+  it("folder-menu +Worktree PRESENT when isGitRepo === true", () => {
     renderList(makeSession({ isGitRepo: true }));
-    expect(screen.getByTestId("folder-spawn-worktree-btn")).toBeTruthy();
+    fireEvent.contextMenu(screen.getByTestId("folder-home-row-/project/foo"));
+    expect(screen.getByTestId("folder-menu-item-new-worktree")).toBeTruthy();
   });
 
-  it("folder-header +Worktree PRESENT when isGitRepo === undefined (unknown / legacy — no regression)", () => {
+  it("folder-menu +Worktree PRESENT when isGitRepo === undefined (unknown / legacy — no regression)", () => {
     renderList(makeSession({ isGitRepo: undefined }));
-    expect(screen.getByTestId("folder-spawn-worktree-btn")).toBeTruthy();
+    fireEvent.contextMenu(screen.getByTestId("folder-home-row-/project/foo"));
+    expect(screen.getByTestId("folder-menu-item-new-worktree")).toBeTruthy();
   });
 });
 
@@ -208,7 +211,7 @@ describe("SessionList — +Worktree isGitRepo gate (gate-session-worktree-button
 // there, so a pinned git repo lost its `+ New Worktree` button whenever its
 // last session ended. See change: fix-openspec-board-worktree-button-gating.
 describe("SessionList — folder +Worktree on a zero-session pinned folder", () => {
-  it("folder-header +Worktree PRESENT for a pinned git folder with no sessions", () => {
+  it("folder-menu +Worktree PRESENT for a pinned git folder with no sessions", () => {
     render(
       <TestRouter>
         <ThemeProvider>
@@ -223,6 +226,7 @@ describe("SessionList — folder +Worktree on a zero-session pinned folder", () 
         </ThemeProvider>
       </TestRouter>,
     );
-    expect(screen.getByTestId("folder-spawn-worktree-btn")).toBeTruthy();
+    fireEvent.contextMenu(screen.getByTestId("folder-home-row-/repo"));
+    expect(screen.getByTestId("folder-menu-item-new-worktree")).toBeTruthy();
   });
 });

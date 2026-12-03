@@ -1,14 +1,21 @@
 import path from 'node:path';
-import { createResearchSessionService, createResearchSessionStore, ResearchSessionError } from './research-session-service.mjs';
+import { pathToFileURL } from 'node:url';
+import { createResearchSessionService, createResearchSessionStore, FALLBACK_RESEARCH_LOOP_ROOT, ResearchSessionError } from './research-session-service.mjs';
 import { createResearchDispatchService, createResearchDispatchStore } from './research-dispatch-service.mjs';
 import { createResearchCommunicationService, createResearchCommunicationStore } from './research-communication-service.mjs';
 import { createResearchCollaborationService, createResearchCollaborationStore, ResearchCollaborationError } from './research-collaboration-service.mjs';
+import { createResearchRouterStore } from './research-router-store.mjs';
+import { createResearchBlackboardService } from './research-blackboard-service.mjs';
 
 export * from './research-session-service.mjs';
 export * from './research-dispatch-service.mjs';
 export * from './research-communication-service.mjs';
 export * from './research-collaboration-service.mjs';
 export * from './research-dispatch-receipts.mjs';
+export * from './research-router-store.mjs';
+export * from './research-blackboard-service.mjs';
+
+const LOCAL_OWNERS = ['["host","inert-operator"]', '["urn:pi-dashboard:local-operator","local-operator"]'];
 
 /** Compose the persisted research services with an authenticated native host. */
 export function createResearchServices(deps) {
@@ -26,6 +33,26 @@ export function createResearchServices(deps) {
   let communication;
   let collaboration;
   const isWaitingCoordinator = (id, tenureId) => dispatch?.isWaitingCoordinator(id, tenureId) ?? false;
+  const mainPolicy = verified => managed ? collaboration.getSchedulingPolicy({ parent: verified.parent, verified }) : null;
+  const router = createResearchRouterStore(path.join(deps.privateDir, 'router'));
+  const blackboard = createResearchBlackboardService({ directory: path.join(deps.privateDir, 'blackboard'),
+    historical: scope => [...dispatch.listFindings(scope), ...communication.listFindings(scope)] });
+  const harvestFinding = (scope, entry) => {
+    try { blackboard.harvest(scope, entry); } catch { /* The durable dispatch or message ledger still supplies the finding. */ }
+  };
+  const readResearchScope = deps.readResearchScope ?? (async ({ cwd, ownerKey }) => {
+    try {
+      const root = deps.researchLoopRoot ?? process.env.PI_RESEARCH_LOOP_ROOT ?? FALLBACK_RESEARCH_LOOP_ROOT;
+      if (!path.isAbsolute(root)) return null;
+      const { readResearchCharterBinding } = await import(pathToFileURL(path.join(root, 'src', 'charter-binding.mjs')).href);
+      const owners = LOCAL_OWNERS.includes(ownerKey) ? LOCAL_OWNERS : [ownerKey];
+      const bindings = owners.map(owner => ({ ownerKey: owner, binding: readResearchCharterBinding({ cwd, ownerKey: owner, privateDir: deps.privateDir }) }))
+        .filter(({ binding }) => binding.status !== 'not-adopted');
+      if (bindings.length !== 1 || bindings[0].binding.status !== 'current') return null;
+      const { adoptionId, currentCharterHash } = bindings[0].binding;
+      return { cwd, ownerKey: bindings[0].ownerKey, adoptionId, charterHash: currentCharterHash };
+    } catch { return null; }
+  });
 
   const sessions = createResearchSessionService({
     store: createResearchSessionStore(path.join(deps.privateDir, 'session-reservations')),
@@ -38,6 +65,12 @@ export function createResearchServices(deps) {
     pendingPluginRefRegistry: deps.pendingPluginRefRegistry,
     pendingPrincipalOwnerRegistry: deps.pendingPrincipalOwnerRegistry,
     initialPrompts: deps.initialPrompts,
+    researchLoopRoot: deps.researchLoopRoot,
+    getWorkflowContext: (scope, assignment) => {
+      const peers = dispatch.startupPeers(scope, assignment);
+      try { return { peers, entries: blackboard.snapshot(scope, 3, Infinity, ['conclusion', 'finding']).entries }; }
+      catch { return { peers }; } // A shared-note read can be retried after the assignment starts.
+    },
     spawn: async (cwd, options) => {
       const result = await deps.spawn(cwd, options);
       try { deps.onSpawnResult?.(cwd, result); } catch { /* The host retains its process watchdog. */ }
@@ -80,6 +113,11 @@ export function createResearchServices(deps) {
     listSessions: deps.listSessions,
     history: deps.history,
     authorize: authorizeRetainedReport,
+    recentRouterDecision: (scope, sessionId, at) => {
+      try { return router.recentForSession(scope, sessionId, at); }
+      catch { return null; } // Telemetry is independent of dispatch admission.
+    },
+    harvestFinding,
     createSession: sessions.create,
     activateSession: sessions.activate,
     releaseSession: sessions.release,
@@ -87,6 +125,7 @@ export function createResearchServices(deps) {
     isSessionProcessGone: deps.isSessionProcessGone,
     clearTerminalReport: (token, reopenedById) => communication?.clearTerminalReport?.(token, reopenedById),
     hasOpenParentRequest: id => communication?.hasOpenParentRequest?.(id) ?? false,
+    isSessionCompleted: token => communication?.isCompleted(token) ?? false,
     bindDeferredPeerMessages: input => communication.bindDeferredPeerMessages(input),
     expireDeferredPeerMessages: input => communication.expireDeferredPeerMessages(input),
     notifyParent: deps.notifyParent,
@@ -127,8 +166,11 @@ export function createResearchServices(deps) {
     reportAssignment: input => dispatch.handle(input),
     reopenAssignment: input => dispatch.reopenAssignment(input),
     isAssignmentNonActive: token => dispatch.isAssignmentNonActive(token),
-    getPeerContext: id => dispatch.getPeerContext(id),
+    getPeerContext: (id, verified) => mainPolicy(verified)?.mainSessionId === id ? null : dispatch.getPeerContext(id, verified),
+    getMainPeerContext: verified => dispatch.getMainPeerContext(verified, mainPolicy(verified)),
     getPeerTask: input => dispatch.getPeerTask(input),
+    blackboard,
+    harvestFinding,
     isAssignmentCompleted: token => dispatch.isCompleted(token),
     childrenPending: id => dispatch.isWaitingCoordinator(id),
     notifyParent: deps.notifyParent,
@@ -144,6 +186,8 @@ export function createResearchServices(deps) {
     detach: (access, sessionId) => deps.detachParticipant ? deps.detachParticipant(access, sessionId) : Promise.reject(new ResearchCollaborationError(503, 'research-collaboration-unavailable')),
     listPlans: scope => dispatch.listForScope(scope),
     listCommunications: scope => communication.listForScope(scope),
+    readResearchScope,
+    researchState: scope => ({ routerState: router.snapshot(scope), blackboard: blackboard.snapshot(scope, 50) }),
     manageQueue: input => dispatch.manageQueue(input),
     suspendSessions: (ids, reason, tenureId) => dispatch.suspendSessions(ids, reason, tenureId),
     isSessionCompleted: token => dispatch.isCompleted(token) || communication.isCompleted(token),
@@ -163,6 +207,19 @@ export function createResearchServices(deps) {
     communication,
     collaboration,
     sessions,
+    router: {
+      async handle({ body, principal, expiresAt }) {
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => !['sessionId', 'decision'].includes(key))
+            || typeof body.sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(body.sessionId)) {
+          throw new ResearchSessionError(400, 'research-router-request-invalid');
+        }
+        const scope = await sessions.authorize({ sessionId: body.sessionId, principal, expiresAt });
+        if (!scope.ownerKey || scope.parent.originDeviceId) throw new ResearchSessionError(404, 'research-session-parent-not-joined');
+        const decisionId = router.record(scope, scope.parent.id, body.decision);
+        await dispatch.correlateRouterDecision(scope, scope.parent.id, body.decision.decidedAt);
+        return { status: 'ok', decisionId };
+      },
+    },
     tick: () => Promise.all([dispatch.tick(), communication.tick()]),
     dispose() {
       if (disposed) return;

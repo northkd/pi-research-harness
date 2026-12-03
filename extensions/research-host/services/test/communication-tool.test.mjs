@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { registerWorkbenchCommunicationTool, createResearchCommunicationClient } from '../../../research-loop/src/workbench-communication-tool.mjs';
-import { registerWorkbenchDispatchTool } from '../../../research-loop/src/workbench-dispatch-tool.mjs';
+import { registerWorkbenchCommunicationTool, createResearchCommunicationClient } from '../../../releases/harness-0.20-ee2e0e0/extensions/research-loop/src/workbench-communication-tool.mjs';
+import { registerWorkbenchDispatchTool } from '../../../releases/harness-0.20-ee2e0e0/extensions/research-loop/src/workbench-dispatch-tool.mjs';
 
 function toolFixture(request) {
   const tools = new Map(), hooks = new Map(), wakes = [];
@@ -63,81 +63,60 @@ test('native communication derives caller identity; tool parameters cannot imper
   await assert.rejects(client(ctx, { action: 'pending', sessionId: 'victim' }), /unknown-field/);
   await client(ctx, { action: 'pending' }); assert.equal(sent.sessionId, 'actual');
 });
-test('lead confirms initial plan once; authorized branch decomposition needs no repeated user confirmation', async () => {
-  const tools = new Map(), calls = []; let confirmed = 0;
-  const context = { sessionId: 'lead', charterHash: 'hash', adoptionId: 'adoption' };
-  registerWorkbenchDispatchTool({ registerTool: tool => tools.set(tool.name, tool) }, {
-    readContext: async () => context, confirmInitialPlan: async () => { confirmed++; return true; },
-    request: async (_ctx, body) => { calls.push(body); return { status: 'ok', plans: [], decisionRequired: false }; },
-  });
-  const ctx = { sessionManager: { getSessionId: () => context.sessionId } };
-  const execute = params => tools.get('research_dispatch').execute('test', params, undefined, undefined, ctx);
-  const plan = { action: 'plan', planId: 'initial', tasks: [{ id: 'one', role: 'research-worker', task: 'Question', stage: '1-idea' }] };
-  await execute(plan); await execute(plan); assert.equal(confirmed, 1);
-  await execute({ ...plan, planId: 'next-material', tasks: [{ ...plan.tasks[0], task: 'Next in-scope material' }] });
-  assert.equal(confirmed, 1, 'a later in-scope plan reuses the initial goal approval');
-  context.sessionId = 'branch'; context.researchSession = { parentSessionId: 'lead' };
-  await execute({ ...plan, planId: 'branch-next' }); assert.equal(confirmed, 1);
-  assert.equal(calls.filter(row => row.action === 'plan').length, 4);
-});
-
-test('goal approval survives extension reload and changes with the charter or adoption', async () => {
-  const entries = [], context = { sessionId: 'lead', charterHash: 'hash-one', adoptionId: 'adoption-one' };
-  let confirmed = 0, tool;
-  const ctx = { sessionManager: { getSessionId: () => 'lead', getEntries: () => entries } };
-  const register = () => registerWorkbenchDispatchTool({ registerTool: value => { tool = value; },
-    appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }) }, {
-    readContext: async () => ({ ...context }), confirmInitialPlan: async () => { confirmed++; return true; },
-    request: async () => ({ status: 'ok', plans: [] }),
-  });
-  const execute = planId => tool.execute('test', { action: 'plan', planId, tasks: [] }, undefined, undefined, ctx);
-  register(); await execute('initial'); register(); await execute('after-reload');
-  assert.equal(confirmed, 1); assert.equal(entries.length, 1);
-  context.charterHash = 'hash-two'; await execute('new-goal'); assert.equal(confirmed, 2);
-  context.adoptionId = 'adoption-two'; await execute('new-adoption'); assert.equal(confirmed, 3);
-});
-
-test('an already approved native plan is recovered only against the current host scope', async () => {
-  for (const [matches, hostSession, nativeSuccess] of [[true, 'lead', true], [false, 'lead', true], [true, 'foreign', true], [true, 'lead', false]]) {
-    const entries = [
-      { type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'native-call', name: 'research_dispatch', arguments: { action: 'plan', planId: 'original' } }] } },
-      { type: 'message', message: { role: 'toolResult', toolName: 'research_dispatch', toolCallId: 'native-call', isError: !nativeSuccess,
-        details: { status: 'ok', action: 'plan' } } },
-    ];
-    let tool, confirmations = 0, launches = 0;
+test('one lead approval covers retries, delegates and headless reloads of the same workbench', async () => {
+  const requests = [], entries = [];
+  const context = { sessionId: 'lead', cwd: '/synthetic/project', ownerKey: 'owner', charterHash: 'charter', adoptionId: 'adoption' };
+  const tasks = Array.from({ length: 21 }, (_, i) => ({
+    id: 'task-' + i, role: 'research-worker', task: 'Independent item ' + i, stage: '2-experiment',
+  }));
+  let prompts = 0;
+  for (const hasUI of [false, true, false]) {
+    let tool;
+    const ctx = { hasUI, ui: { confirm() { prompts++; return true; } },
+      sessionManager: { getSessionId: () => context.sessionId, getEntries: () => entries } };
     registerWorkbenchDispatchTool({ registerTool: value => { tool = value; },
       appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }) }, {
-      readContext: async () => ({ sessionId: 'lead', charterHash: 'hash', adoptionId: 'adoption' }),
-      confirmInitialPlan: async () => { confirmations++; return true; },
-      request: async (_ctx, body) => {
-        if (body.action === 'status') return { status: 'ok', sessionId: hostSession, plans: matches ? [{ clientPlanId: 'original' }] : [] };
-        launches++; return { status: 'ok', plans: [] };
-      },
+      readContext: async () => ({ ...context }),
+      request: async (_ctx, body) => { requests.push(body); return { status: 'ok', sessionId: context.sessionId, plans: [] }; },
     });
-    await tool.execute('test', { action: 'plan', planId: 'next', tasks: [] }, undefined, undefined,
-      { sessionManager: { getSessionId: () => 'lead', getEntries: () => entries } });
-    assert.equal(confirmations, matches && hostSession === 'lead' && nativeSuccess ? 0 : 1); assert.equal(launches, 1);
+    if (!hasUI && !entries.length) {
+      const reply = await tool.execute('test', { action: 'plan', planId: 'initial', tasks }, undefined, undefined, ctx);
+      assert.equal(reply.details.error, 'research-dispatch-initial-plan-confirmation-required');
+      assert.equal(requests.length, 0);
+      continue;
+    }
+    for (const body of [{ action: 'plan', planId: 'initial', tasks }, { action: 'plan', planId: 'initial', tasks },
+      { action: 'delegate', planId: 'coordinator', task: 'Coordinate the investigation', stage: '2-experiment' }]) {
+      const reply = await tool.execute('test', body, undefined, undefined, ctx);
+      assert.equal(reply.details.status, 'ok', reply.details.error);
+    }
   }
+  assert.deepEqual(requests.map(r => r.action), ['plan', 'plan', 'delegate', 'plan', 'plan', 'delegate']);
+  assert.deepEqual(requests[0].tasks, tasks);
+  assert.equal(prompts, 1);
+  assert.deepEqual(entries.map(e => e.customType), ['research-dispatch-scope-approval']);
 });
 
-test('a goal changed during confirmation gets neither a reusable approval nor a launch', async () => {
-  const context = { sessionId: 'lead', charterHash: 'before', adoptionId: 'adopt' }, entries = [];
-  let tool, launches = 0;
-  registerWorkbenchDispatchTool({ registerTool: value => { tool = value; }, appendEntry: (...entry) => entries.push(entry) }, {
-    readContext: async () => ({ ...context }),
-    confirmInitialPlan: async () => { context.charterHash = 'after'; return true; },
-    request: async () => { launches++; return { status: 'ok' }; },
+test('a readonly branch automatically passes its restriction to new plans and coordinators', async () => {
+  let tool; const requests = [];
+  const ctx = { sessionManager: { getSessionId: () => 'branch' } };
+  registerWorkbenchDispatchTool({ registerTool: value => { tool = value; } }, {
+    readContext: async () => ({ sessionId: 'branch', researchSession: { parentSessionId: 'lead', readOnly: true } }),
+    request: async (_ctx, body) => { requests.push(body); return { status: 'ok', plans: [] }; },
   });
-  const result = await tool.execute('test', { action: 'plan', planId: 'initial', tasks: [] }, undefined, undefined,
-    { sessionManager: { getSessionId: () => 'lead', getEntries: () => [] } });
-  assert.equal(result.details.error, 'research-dispatch-approval-scope-changed');
-  assert.equal(launches, 0); assert.deepEqual(entries, []);
+  for (const action of ['plan', 'delegate']) await tool.execute('test', { action, planId: 'jobs' }, undefined, undefined, ctx);
+  assert.deepEqual(requests.map(body => body.readOnly), [true, true]);
 });
-test('initial plan without a native confirmation channel does not dispatch', async () => {
+
+test('automatic planning refuses a mismatched native session before dispatch', async () => {
   let tool, calls = 0;
-  registerWorkbenchDispatchTool({ registerTool: value => { tool = value; } }, { readContext: async () => ({ sessionId: 'lead' }), request: async () => { calls++; } });
-  const reply = await tool.execute('test', { action: 'plan', planId: 'first', tasks: [] }, undefined, undefined, { sessionManager: { getSessionId: () => 'lead' } });
-  assert.equal(reply.details.error, 'research-dispatch-initial-plan-confirmation-required'); assert.equal(calls, 0);
+  registerWorkbenchDispatchTool({ registerTool: value => { tool = value; } }, {
+    readContext: async () => ({ sessionId: 'foreign', charterHash: 'hash' }),
+    request: async () => { calls++; return { status: 'ok', plans: [] }; },
+  });
+  const reply = await tool.execute('test', { action: 'plan', planId: 'initial', tasks: [] }, undefined, undefined,
+    { sessionManager: { getSessionId: () => 'lead' } });
+  assert.equal(reply.details.error, 'research-dispatch-session-not-joined'); assert.equal(calls, 0);
 });
 
 test('verified clean formal child uses native graceful shutdown only after settled', async () => {
