@@ -12,6 +12,25 @@ Pi Research Harness 是一个面向科研与复杂工程任务的 **多 Agent �
 
 ---
 
+## 界面速览
+
+以下均为工作台实际运行截图，不是效果图。截图取自内置的本地演示项目（`node scripts/create-demo-project.mjs /tmp/research-demo`），演示模式不调用模型，也不写入真实项目。
+
+<table>
+<tr>
+<td width="50%" align="center"><a href="docs/autonomous-collaboration/screenshots/06-agents-demo-1440.png"><img src="docs/autonomous-collaboration/screenshots/06-agents-demo-1440.png" alt="智能体协作画布：Multi-Agent 与 Subagent 关系" /></a><br/><sub><b>智能体协作</b> — Multi-Agent、Subagent 与父子关系同图展示</sub></td>
+<td width="50%" align="center"><a href="docs/autonomous-collaboration/screenshots/12-subagents-spread-1440.png"><img src="docs/autonomous-collaboration/screenshots/12-subagents-spread-1440.png" alt="Subagent 多次执行展开" /></a><br/><sub><b>Subagent 执行展开</b> — 同一子代理的多轮任务卡片就地铺开</sub></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/autonomous-collaboration/screenshots/09-workbench-dark-1440.png"><img src="docs/autonomous-collaboration/screenshots/09-workbench-dark-1440.png" alt="研究工作台：五阶段工作流与阶段产物" /></a><br/><sub><b>研究工作台</b> — 五阶段工作流、任务记录与阶段产物</sub></td>
+<td width="50%" align="center"><a href="docs/workflow-controls/screenshots/18-research-overview-1440.png"><img src="docs/workflow-controls/screenshots/18-research-overview-1440.png" alt="研究总览与主张评审" /></a><br/><sub><b>研究总览</b> — 主张、评审、预算与观测用量</sub></td>
+</tr>
+</table>
+
+> 截图右下角的「本地模拟演示」浮层只出现在演示模式；正常运行时不会显示。
+
+---
+
 ## 让 AI 助手直接帮你部署（推荐）
 
 如果你正在使用 Claude Code、Codex CLI、Cursor、Pi 或 Antigravity 等 AI 编程助手，可以直接把下面这段指令发给它，它会自动按规范检查本机环境、向你确认模型与路径并完成部署与校验：
