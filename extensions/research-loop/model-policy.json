@@ -15,10 +15,13 @@
       "cliproxy/sqface-deepseek-flash-1017[1m]": "sqface",
       "cliproxy/deepseek-flash[1m]": "official"
     },
-    "primaryTimeoutMs": 4500,
-    "fallbackTimeoutMs": 5000,
+    "primaryTimeoutMs": 15000,
+    "fallbackTimeoutMs": 20000,
     "circuitBreakerMs": 60000,
-    "maxTokens": 512,
+    "maxTokens": null,
+    "thinking": { "type": "enabled" },
+    "reasoningEffort": "max",
+    "maxAgentTurns": 4,
     "temperature": 0,
     "failOpen": true,
     "smoothAutoApprove": true
