@@ -14,20 +14,51 @@ function list(value, maxItems, maxChars, required = false) {
   if (!Array.isArray(value) || value.length > maxItems || required && !value.length) throw new Error("analysis-output-invalid");
   return value.map((v) => text(v, maxChars));
 }
-function validateProposal(raw, sources) {
-  let parsed;
-  try {
-    parsed = JSON.parse(raw.trim().replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```$/, ""));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-  } catch {
-    throw new Error("analysis-output-invalid");
+function parseProposalJson(raw) {
+  const tryParse = (candidate) => {
+    try {
+      const value = JSON.parse(candidate);
+      return value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+    } catch {
+      return void 0;
+    }
+  };
+  const trimmed = raw.trim();
+  const direct = tryParse(trimmed.replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```$/, ""));
+  if (direct) return direct;
+  const fenced = trimmed.match(/```(?:json)?\s*\n([\s\S]*?)\n```/i);
+  if (fenced) {
+    const parsed = tryParse(fenced[1].trim());
+    if (parsed) return parsed;
   }
+  let depth = 0, start = -1, quoted = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (!depth) {
+      if (ch === "{") { start = i; depth = 1; }
+    } else if (quoted) {
+      if (ch === "\\") i++;
+      else if (ch === '"') quoted = false;
+    } else if (ch === '"') quoted = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        const parsed = tryParse(trimmed.slice(start, i + 1));
+        if (parsed) return parsed;
+      }
+    }
+  }
+  throw new Error("analysis-output-invalid");
+}
+function validateProposal(raw, sources) {
+  const parsed = parseProposalJson(raw);
   if (!Array.isArray(parsed.items) || !parsed.items.length || parsed.items.length > 30) throw new Error("analysis-output-invalid");
   const ids = new Set(sources.map((source) => source.id));
   const items = parsed.items.map((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("analysis-output-invalid");
     const row = item;
-    const sourceIds = list(row.sourceIds, 16, 64, true);
+    const sourceIds = list(row.sourceIds, Number.POSITIVE_INFINITY, 64, true);
     if (sourceIds.some((id) => !ids.has(id))) throw new Error("analysis-output-invalid-source");
     return { text: text(row.text, 2e3), sourceIds: [...new Set(sourceIds)], unverified: true };
   });
@@ -145,6 +176,7 @@ export {
   ADOPTION_SYSTEM_PROMPT,
   analysisPrompt,
   analyzeSnapshot,
+  parseProposalJson,
   prepareAnalysisPrompt,
   validateProposal
 };

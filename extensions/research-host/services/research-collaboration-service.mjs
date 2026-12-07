@@ -247,7 +247,10 @@ export function createResearchCollaborationService(deps) {
       if (reconcile(state)) state = save(state);
       const adopted = (await deps.connection(access)).adopted;
       const scope = await deps.readResearchScope?.({ cwd: state.cwd, ownerKey: currentOf(state)?.dispatchOwnerKey ?? access.ownerKey });
-      await admitted(access); return projection(state, adopted, deps.researchState?.(scope));
+      await admitted(access);
+      const researchExtras = deps.researchState?.(scope) ?? {};
+      const supervision = deps.supervisionSnapshot?.({ cwd: state.cwd, ownerKey: currentOf(state)?.dispatchOwnerKey ?? state.ownerKey }, currentOf(state)?.id ?? null) ?? null;
+      return projection(state, adopted, { ...researchExtras, ...(supervision ? { supervision } : {}) });
     });
   }
 
@@ -259,7 +262,7 @@ export function createResearchCollaborationService(deps) {
       revision(state, body.expectedRevision);
       const connection = await deps.connection(access);
       if (!connection.adopted && body.action !== 'detach') fail(409, 'res-workflow-not-connected');
-      let extras = {}, suspend = [], suspendTenureId, queueCommand;
+      let extras = {}, suspend = [], suspendTenureId, queueCommand, tenureChange;
       if (body.action === 'select-main') {
         let selected = await sessionFor(access, body.sessionId);
         if (!live(selected)) fail(409, 'research-collaboration-main-not-active');
@@ -276,6 +279,7 @@ export function createResearchCollaborationService(deps) {
           const tenure = { id: `tenure-${mint()}`, ordinal: state.tenures.length + 1, mainSessionId: selected.id, startedAt: at(), status: 'current', sessionIds: [selected.id], snapshots: {}, adoptionId: verified.adoptionId, charterHash: verified.charterHash, dispatchOwnerKey: verified.ownerKey ?? access.ownerKey, importLegacy: state.tenures.length === 0 };
           delete state.detached[selected.id]; state.tenures.push(tenure); state.currentTenureId = tenure.id;
           reconcile(state); state = save(state);
+          tenureChange = { cwd: state.cwd, ownerKey: tenure.dispatchOwnerKey ?? state.ownerKey, previousTenureId: previous?.id ?? null, nextTenureId: tenure.id, nextMainSessionId: selected.id };
         }
       } else if (body.action === 'limits') {
         for (const name of ['maxMultiAgents', 'maxSubagents']) if (!Number.isSafeInteger(body[name]) || body[name] < 1 || body[name] > COLLABORATION_LIMIT_MAXIMUMS[name]) fail(400, 'research-collaboration-limits-invalid');
@@ -298,7 +302,10 @@ export function createResearchCollaborationService(deps) {
           for (const id of targetTenure.sessionIds) ids.add(id);
           if (targetTenure.status === 'current') freeze(targetTenure, [...scoped.values()], true);
           targetTenure.status = 'removed'; targetTenure.endedAt ??= at();
-          if (state.currentTenureId === targetTenure.id) state.currentTenureId = null;
+          if (state.currentTenureId === targetTenure.id) {
+            state.currentTenureId = null;
+            tenureChange = { cwd: state.cwd, ownerKey: targetTenure.dispatchOwnerKey ?? state.ownerKey, previousTenureId: targetTenure.id, nextTenureId: null, nextMainSessionId: null };
+          }
         }
         // The same conversation can have a later tenure. Removing its archived
         // role does not remove its independently selected current role.
@@ -353,11 +360,12 @@ export function createResearchCollaborationService(deps) {
         }
       } else fail(400, 'research-collaboration-action-invalid');
       await admitted(access);
-      return { extras, suspend, suspendTenureId, queueCommand };
-    }).then(async ({ extras, suspend, suspendTenureId, queueCommand }) => {
+      return { extras, suspend, suspendTenureId, queueCommand, tenureChange };
+    }).then(async ({ extras, suspend, suspendTenureId, queueCommand, tenureChange }) => {
       // Never acquire the dispatcher lock while holding the shared admission
       // mutex: the dispatcher itself reserves slots through this service.
       if (suspend.length) await deps.suspendSessions?.(suspend, body.action === 'select-main' ? 'main-agent-changed' : 'participant-removed', suspendTenureId);
+      if (tenureChange) await deps.onTenureChanged?.(tenureChange);
       if (queueCommand) extras.queueAction = await deps.manageQueue(queueCommand);
       await deps.onChanged?.();
       return { ...(await snapshot(access)), ...extras };
@@ -517,10 +525,15 @@ export function createResearchCollaborationService(deps) {
     });
   }
   const isCurrentMainSession = sessionId => [...states.values()].some(state => currentOf(state)?.mainSessionId === sessionId);
+  const listActiveTenures = () => [...states.values()].flatMap(state => {
+    const current = currentOf(state);
+    if (!current) return [];
+    return [{ cwd: state.cwd, ownerKey: current.dispatchOwnerKey ?? state.ownerKey, tenureId: current.id, mainSessionId: current.mainSessionId }];
+  });
   const hasActiveChildren = sessionId => [...states.values()].some(state =>
     state.nativeQueue.some(row => row.parentSessionId === sessionId && !terminalNative(row))
     || (state.sessionReservations ?? []).some(row => row.parentSessionId === sessionId && row.status !== 'released'));
   const hasReactivatedReservation = spawnToken => !!spawnToken && [...states.values()].some(state =>
     (state.sessionReservations ?? []).some(row => row.spawnToken === spawnToken && row.status !== 'released' && row.reactivated === true));
-  return { snapshot, mutate, native, getSchedulingPolicy: policy, checkSchedulingCapacity, assertDispatchAllowed, assertParticipationAllowed, isKnownManaged, retainedBinding, acquireSchedulingReservation, releaseSchedulingReservation, isCurrentMainSession, hasActiveChildren, hasReactivatedReservation };
+  return { snapshot, mutate, native, getSchedulingPolicy: policy, checkSchedulingCapacity, assertDispatchAllowed, assertParticipationAllowed, isKnownManaged, retainedBinding, acquireSchedulingReservation, releaseSchedulingReservation, isCurrentMainSession, listActiveTenures, hasActiveChildren, hasReactivatedReservation };
 }

@@ -121,4 +121,63 @@ describe("ResearchBlackboardView", () => {
     rerender(<ResearchBlackboardView {...props} />);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("renders disputed and superseded lifecycle badges, toggles hidden superseded items, and jumps via reader links", () => {
+    const lifecycleEntries: ResearchBlackboardEntry[] = [
+      {
+        ...baseline, id: "old-claim", category: "conclusion", title: "旧势垒结论 0.42 eV",
+        summary: "初版粗网格结果。", evidence: ["results/v1.csv"], tags: [],
+        status: "superseded", disputedBy: ["challenge-claim"], supersededBy: "new-claim",
+        updatedAt: "2026-12-02T09:00:00Z",
+      },
+      {
+        ...baseline, id: "challenge-claim", category: "open-question", title: "质疑粗网格收敛性",
+        summary: "1x1x1 k 网格未收敛。", evidence: ["results/kmesh.log"], tags: [],
+        disputes: "old-claim",
+        updatedAt: "2026-12-02T09:10:00Z",
+      },
+      {
+        ...baseline, id: "new-claim", category: "conclusion", title: "收敛势垒结论 0.29 eV",
+        summary: "4x4x4 k 网格复算收敛。", evidence: ["results/v2.csv"], tags: [],
+        supersedes: "old-claim",
+        updatedAt: "2026-12-02T09:20:00Z",
+      },
+      {
+        ...baseline, id: "disputed-claim", category: "finding", title: "界面扩散温度拐点",
+        summary: "尚待复核。", evidence: [], tags: [],
+        status: "disputed", disputedBy: ["challenge-claim"],
+        updatedAt: "2026-12-02T08:30:00Z",
+      },
+    ];
+    render(<ResearchBlackboardView entries={lifecycleEntries} />);
+
+    // Superseded card is dimmed and marked; disputed card is marked.
+    const oldCard = screen.getByRole("button", { name: "旧势垒结论 0.42 eV" }).closest("article")!;
+    expect(oldCard.getAttribute("data-lifecycle")).toBe("superseded");
+    expect(within(oldCard).getByText("已被取代")).toBeTruthy();
+
+    const disputedCard = screen.getByRole("button", { name: "界面扩散温度拐点" }).closest("article")!;
+    expect(disputedCard.getAttribute("data-lifecycle")).toBe("disputed");
+    expect(within(disputedCard).getByText("存疑")).toBeTruthy();
+
+    // Toggle hides superseded entries and updates counts.
+    const toggle = screen.getByRole("button", { name: "隐藏已被取代 (1)" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByRole("button", { name: "旧势垒结论 0.42 eV" })).toBeNull();
+    expect(screen.getByRole("button", { name: "全部 (3)" })).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "旧势垒结论 0.42 eV" })).toBeTruthy();
+
+    // Reader exposes clickable lifecycle links between superseded, disputing, and superseding entries.
+    fireEvent.click(screen.getByRole("button", { name: "旧势垒结论 0.42 eV" }));
+    const oldDialog = within(screen.getByRole("dialog", { name: "旧势垒结论 0.42 eV" }));
+    expect(oldDialog.getByText("old-claim")).toBeTruthy();
+    fireEvent.click(oldDialog.getByRole("button", { name: /查看取代结论：收敛势垒结论 0\.29 eV/ }));
+    const newDialog = within(screen.getByRole("dialog", { name: "收敛势垒结论 0.29 eV" }));
+    expect(newDialog.getByText("new-claim")).toBeTruthy();
+    fireEvent.click(newDialog.getByRole("button", { name: /查看原条目：旧势垒结论 0\.42 eV/ }));
+    expect(screen.getByRole("dialog", { name: "旧势垒结论 0.42 eV" })).toBeTruthy();
+  });
 });

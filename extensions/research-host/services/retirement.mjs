@@ -6,7 +6,7 @@ import { checkResearchRetirement } from '../../releases/harness-0.20-ee2e0e0/ext
 import { createLocalRetirementProbe } from '../../releases/harness-0.20-ee2e0e0/extensions/research-loop/src/retirement-probe.mjs';
 import { createResearchDispatchStore } from './research-dispatch-service.mjs';
 import { createResearchCommunicationStore } from './research-communication-service.mjs';
-import { createResearchSessionStore, researchProvenanceOf } from './research-session-service.mjs';
+import { createResearchSessionStore, researchProvenanceOf, isPersistentSupervisorProvenance } from './research-session-service.mjs';
 import { createResearchCollaborationStore } from './research-collaboration-service.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'blocked']);
@@ -139,6 +139,7 @@ export function createResearchRetirementService({ privateDir, sessions, communic
     if (row.pendingUIRequests?.length) return unavailable('retirement-native-ui-pending');
     const child = researchProvenanceOf(row);
     if (child?.origin !== 'research_session') return unavailable('not-formal-research-child');
+    if (isPersistentSupervisorProvenance(child)) return unavailable('persistent-supervisor-tenure-scoped');
     let binding = await readBinding(row);
     binding = { ...binding, sessionId: row.id, researchSession: child };
     const report = readResearchRetirementReport({ privateDir, row, binding });

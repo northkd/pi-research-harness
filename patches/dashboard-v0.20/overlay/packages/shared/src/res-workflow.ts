@@ -88,6 +88,8 @@ export interface ResearchRouterState {
   totalDecisions: number;
 }
 
+export type ResearchBlackboardEntryStatus = 'active' | 'disputed' | 'superseded';
+
 export interface ResearchBlackboardEntry {
   id: string;
   requestId?: string;
@@ -101,6 +103,13 @@ export interface ResearchBlackboardEntry {
   planId?: string;
   taskId?: string;
   source: 'explicit' | 'report' | 'decision' | 'communication';
+  status?: ResearchBlackboardEntryStatus;
+  disputes?: string;
+  supersedes?: string;
+  disputedBy?: string[];
+  supersededBy?: string;
+  disputedAt?: string;
+  supersededAt?: string;
   createdAt: string;
   updatedAt: string;
 }

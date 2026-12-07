@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createResearchRouterStore } from '../research-router-store.mjs';
 import { createResearchBlackboardService, findingFromMessage, findingFromReport } from '../research-blackboard-service.mjs';
-import { loadResearchModelPolicy, resolveRoleModel } from '../research-session-service.mjs';
+import { buildResearchSessionInitialPrompt, loadResearchModelPolicy, resolveRoleModel, validateResearchTasks } from '../research-session-service.mjs';
 import { createResearchDispatchService } from '../research-dispatch-service.mjs';
 import { createResearchCommunicationService } from '../research-communication-service.mjs';
 
@@ -133,4 +133,149 @@ test('cross-plan discovery and delivery require the exact scope and tenure', asy
   assert.deepEqual(fanout.messages.map(row => [row.targetPlanId, row.deferred]), [['live', false], ['queued', true]]);
   assert.deepEqual(notices, ['worker-live']);
   assert.deepEqual(communication.listForScope(scope).map(row => row.edgeKind), ['cross-plan-peer', 'cross-plan-peer', 'cross-plan-peer']);
+});
+
+test('blackboard disputes and supersedes entries including historical reports, preserves lifecycle across restart, and excludes superseded from startup snapshots', async t => {
+  const directory = temporary(t);
+  const plan = { id: 'plan-1', updatedAt: timestamp(0) };
+  const historicReport = findingFromReport(plan, {
+    id: 'calc-1', role: 'research-numerics', sessionId: 'worker-1', status: 'completed',
+    summary: 'Initial barrier estimated at 0.42 eV.', finishedAt: timestamp(10), evidence: ['results/barrier_v1.csv'],
+  });
+  let ms = 20;
+  let blackboard = createResearchBlackboardService({
+    directory,
+    now: () => new Date(start + ms),
+    historical: () => [historicReport],
+  });
+  const sessions = new Map([
+    ['worker-2', { id: 'worker-2', cwd: scope.cwd, status: 'idle', scope,
+      researchSession: { workflowCwd: scope.cwd, charterHash: scope.charterHash, adoptionId: scope.adoptionId, parentSessionId: 'main', role: 'research-critic', dispatchId: 'plan-2', taskId: 'check-1' } }],
+  ]);
+  const communication = createResearchCommunicationService({
+    getSession: id => sessions.get(id), listSessions: () => [...sessions.values()],
+    authorize: async ({ sessionId }) => ({ parent: sessions.get(sessionId), ...sessions.get(sessionId).scope }),
+    blackboard,
+  });
+
+  // Missing target returns 404; both disputes and supersedes returns 400; self-target returns 400.
+  assert.throws(
+    () => blackboard.publish(scope, { sessionId: 'worker-2', role: 'research-critic' }, {
+      requestId: 'bad-missing', category: 'open-question', title: 'Challenge missing', summary: 'Missing target.', disputes: 'non-existent',
+    }),
+    err => err.statusCode === 404 && err.code === 'research-blackboard-target-not-found',
+  );
+  assert.throws(
+    () => blackboard.publish(scope, { sessionId: 'worker-2', role: 'research-critic' }, {
+      requestId: 'bad-both', category: 'open-question', title: 'Both links', summary: 'Invalid.', disputes: historicReport.id, supersedes: historicReport.id,
+    }),
+    err => err.statusCode === 400 && err.code === 'research-blackboard-finding-invalid',
+  );
+
+  // Dispute the historical report through the communication service allowlist.
+  const challengeRes = await communication.handle({
+    body: {
+      sessionId: 'worker-2', action: 'publish_finding', requestId: 'challenge-1', category: 'open-question',
+      title: 'Barrier v1 used unconverged k-mesh', summary: 'Evidence file barrier_v1.csv used 1x1x1 k-grid.',
+      evidence: ['results/kmesh_audit.log'], disputes: historicReport.id,
+    },
+  });
+  assert.equal(challengeRes.status, 'ok');
+  assert.equal(challengeRes.entry.disputes, historicReport.id);
+
+  // Idempotent retry does not duplicate disputedBy.
+  const retryChallenge = await communication.handle({
+    body: {
+      sessionId: 'worker-2', action: 'publish_finding', requestId: 'challenge-1', category: 'open-question',
+      title: 'Barrier v1 used unconverged k-mesh', summary: 'Evidence file barrier_v1.csv used 1x1x1 k-grid.',
+      evidence: ['results/kmesh_audit.log'], disputes: historicReport.id,
+    },
+  });
+  assert.deepEqual(retryChallenge.entry, challengeRes.entry);
+
+  const afterDispute = blackboard.snapshot(scope, 10);
+  const disputedTarget = afterDispute.entries.find(row => row.id === historicReport.id);
+  assert.equal(disputedTarget.status, 'disputed');
+  assert.deepEqual(disputedTarget.disputedBy, [challengeRes.entry.id]);
+  assert.equal(disputedTarget.updatedAt, historicReport.updatedAt, 'disputing does not bump target updatedAt');
+
+  // Supersede with a verified replacement conclusion.
+  ms = 40;
+  const replacementRes = await communication.handle({
+    body: {
+      sessionId: 'worker-2', action: 'publish_finding', requestId: 'replace-1', category: 'conclusion',
+      title: 'Converged barrier is 0.29 eV', summary: 'Recomputed with 4x4x4 k-mesh; supersedes unconverged 0.42 eV estimate.',
+      evidence: ['results/barrier_v2.csv'], supersedes: historicReport.id,
+    },
+  });
+  assert.equal(replacementRes.entry.supersedes, historicReport.id);
+
+  // Re-harvesting the old report & restarting the service must preserve superseded + disputedBy metadata.
+  blackboard.harvest(scope, { ...historicReport, updatedAt: timestamp(50) });
+  blackboard = createResearchBlackboardService({ directory, historical: () => [historicReport] });
+
+  const fullBoard = blackboard.snapshot(scope, 10);
+  assert.equal(fullBoard.counts.total, 3);
+  const supersededTarget = fullBoard.entries.find(row => row.id === historicReport.id);
+  assert.equal(supersededTarget.status, 'superseded');
+  assert.equal(supersededTarget.supersededBy, replacementRes.entry.id);
+  assert.deepEqual(supersededTarget.disputedBy, [challengeRes.entry.id]);
+
+  // Startup digest snapshot excludes superseded entries while keeping active & disputed entries.
+  const startupBoard = blackboard.snapshot(scope, 5, Infinity, ['conclusion', 'finding'], { excludeSuperseded: true });
+  assert.deepEqual(startupBoard.entries.map(row => row.id), [replacementRes.entry.id]);
+});
+
+test('validateResearchTasks and workflowDigest expose commHint and DAG peer tags without leaking private task bodies', async () => {
+  const validated = validateResearchTasks([
+    { id: 'producer', role: 'research-numerics', stage: '2-experiment', task: 'PRIVATE_PRODUCER_BODY', commHint: '  Publish schema memo to consumer  ' },
+    { id: 'consumer', role: 'research-critic', stage: '3-review', task: 'PRIVATE_CONSUMER_BODY', dependsOn: ['producer'], commHint: 'Cross-check barrier units with producer' },
+  ]);
+  assert.equal(validated[0].commHint, 'Publish schema memo to consumer');
+  assert.throws(() => validateResearchTasks([{ id: 'bad', role: 'research-critic', stage: '3-review', task: 'ok', commHint: '   ' }]), /task-invalid/);
+  assert.throws(() => validateResearchTasks([{ id: 'bad', role: 'research-critic', stage: '3-review', task: 'ok', commHint: 'x'.repeat(241) }]), /task-invalid/);
+
+  const plan = {
+    schema: 'pi-research-dispatch.v1', kind: 'plan', id: 'plan-peer', parentSessionId: 'lead', rootSessionId: 'lead', ...scope,
+    status: 'running', concurrency: 2, createdAt: timestamp(0),
+    tasks: [
+      { ...validated[0], status: 'running', spawnToken: 'tok-p', sessionId: 'sess-p', requestId: 'req-p' },
+      { ...validated[1], status: 'queued', requestId: 'req-c' },
+    ],
+  };
+  const rows = [
+    { id: 'lead', status: 'idle' },
+    { id: 'sess-p', status: 'idle', researchSession: { ...scope, workflowCwd: scope.cwd, parentSessionId: 'lead', dispatchId: 'plan-peer', taskId: 'producer', spawnToken: 'tok-p', requestId: 'req-p' } },
+  ];
+  const dispatch = createResearchDispatchService({
+    store: { readAll: () => [plan], write() {} },
+    listSessions: () => rows, getSession: id => rows.find(row => row.id === id),
+    authorize: async ({ sessionId }) => ({ ...scope, parent: rows.find(row => row.id === sessionId) }),
+  });
+  const peers = dispatch.startupPeers(scope, { dispatchId: 'plan-peer', taskId: 'producer' });
+  assert.equal(peers.length, 1);
+  assert.deepEqual(peers[0].dependsOn, ['producer']);
+  assert.equal(peers[0].commHint, 'Cross-check barrier units with producer');
+  assert.equal(JSON.stringify(peers).includes('PRIVATE_'), false);
+
+  const prompt = buildResearchSessionInitialPrompt(
+    { ...scope, parentSessionId: 'lead', role: 'research-numerics', stage: '2-experiment', task: 'Compute baseline', dispatchId: 'plan-peer', taskId: 'producer' },
+    { dispatchId: 'plan-peer', taskId: 'producer', commHint: validated[0].commHint, prerequisiteResults: [] },
+    {
+      peers,
+      entries: [
+        { id: 'old-1', title: 'Stale claim', summary: 'Should be skipped.', status: 'superseded', evidence: ['old.csv'] },
+        { id: 'disp-1', title: 'Disputed claim', summary: 'Verify k-mesh first.', status: 'disputed', evidence: ['kmesh.csv'] },
+        { id: 'ok-1', title: 'Verified claim', summary: 'Ready for reuse.', evidence: ['ok.csv'] },
+      ],
+    },
+  );
+  assert.equal(prompt.includes('Stale claim'), false);
+  assert.match(prompt, /\[DISPUTED\] \[disp-1\] Disputed claim: Verify k-mesh first\. \(evidence: kmesh\.csv\)/);
+  assert.match(prompt, /\[ok-1\] Verified claim: Ready for reuse\. \(evidence: ok\.csv\)/);
+  assert.match(prompt, /Peer coordination note: Publish schema memo to consumer/);
+  assert.match(prompt, /\[consumer\] research-critic \(queued, 3-review\) plan-peer:consumer \[depends on you; accepts async decision\/progress memo via taskId\] — coord: Cross-check barrier units with producer/);
+  assert.match(prompt, /Blackboard doubt SOP:/);
+  assert.match(prompt, /supersedes="<entry-id>"/);
+  dispatch.dispose();
 });

@@ -481,13 +481,16 @@ export function ResearchCommunicationFeed({
     }}>
       {tab === "blackboard" && (visibleEntries.length ? visibleEntries.map(entry => {
         const expanded = expandedId === entry.id;
-        return <article key={entry.id} data-testid="research-blackboard-card" data-category={entry.category} data-expanded={expanded} className="research-comm-card bg-[var(--bg-primary)]">
+        const lifecycle = entry.status === "superseded" || entry.status === "disputed" ? entry.status : "active";
+        return <article key={entry.id} data-testid="research-blackboard-card" data-category={entry.category} data-lifecycle={lifecycle} data-expanded={expanded} className={`research-comm-card bg-[var(--bg-primary)] ${lifecycle === "superseded" ? "opacity-65" : ""}`}>
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
             <span className={`rounded px-1.5 py-0.5 font-medium ${categoryClass[entry.category]}`}>{blackboardCategories.find(([key]) => key === entry.category)?.[1]}</span>
+            {lifecycle === "disputed" && <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-[var(--accent-orange)]">存疑</span>}
+            {lifecycle === "superseded" && <span className="rounded bg-[var(--bg-tertiary)] px-1.5 py-0.5 font-medium text-[var(--text-tertiary)]">已被取代</span>}
             <span className="research-hub-author min-w-0 truncate rounded bg-[var(--bg-tertiary)] px-1.5 py-0.5 text-[var(--text-secondary)]">{entry.authorRole || "协作智能体"}</span>
             <time dateTime={entry.updatedAt} title={entry.updatedAt} className="ml-auto text-[var(--text-tertiary)]">{relativeTime(entry.updatedAt)}</time>
           </div>
-          <h3 className="research-hub-headline m-0 truncate text-xs font-semibold text-[var(--text-primary)]" title={entry.title}>{entry.title}</h3>
+          <h3 className={`research-hub-headline m-0 truncate text-xs font-semibold text-[var(--text-primary)] ${lifecycle === "superseded" ? "line-through" : ""}`} title={entry.title}>{entry.title}</h3>
           <p className={`m-0 text-xs leading-relaxed text-[var(--text-secondary)] ${expanded ? "research-hub-detail whitespace-pre-wrap break-words" : "line-clamp-2"}`}>{entry.summary}</p>
           <EvidenceChips paths={entry.evidence ?? []} onOpen={onOpenEvidence} />
           <button type="button" aria-expanded={expanded} onClick={() => setExpandedId(expanded ? null : entry.id)} className="text-[11px] text-[var(--accent-text)]">{expanded ? "收起完整内容" : "展开完整内容"}</button>

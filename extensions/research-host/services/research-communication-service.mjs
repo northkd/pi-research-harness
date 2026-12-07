@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { ResearchSessionError, researchProvenanceOf } from './research-session-service.mjs';
+import { ResearchSessionError, researchProvenanceOf, isPersistentSupervisorProvenance } from './research-session-service.mjs';
 import { findingFromMessage } from './research-blackboard-service.mjs';
 
 const SCHEMA = 'pi-research-communication.v1';
@@ -120,6 +120,7 @@ export function createResearchCommunicationService(deps) {
   function peerSettled(row) {
     if (!isPeer(row) || row.kind !== 'request' || row.resolvedBy) return false;
     return row.peerSettled === true || [sourceEndpoint(row), targetEndpoint(row)].some(({ planId, taskId, sessionId }) => {
+      if (sessionId && deps.isHibernatedSupervisor?.(sessionId) === true) return false;
       if (planId && peerTask(planId, taskId)?.state === 'ended') return true;
       const session = sessionId && (deps.getSession(sessionId) ?? deps.history?.().find(item => item.id === sessionId));
       const token = researchProvenanceOf(session)?.spawnToken;
@@ -166,12 +167,24 @@ export function createResearchCommunicationService(deps) {
     if (context.state === 'ended' || peer.state === 'ended') fail(409, 'peer-ended');
     if (peer.sessionId) {
       let checked;
-      try { checked = await deps.authorize({ sessionId: peer.sessionId, principal: input.principal, expiresAt: input.expiresAt }); }
-      catch { fail(404, 'recipient-not-found'); }
+      const hibernated = deps.isHibernatedSupervisor?.(peer.sessionId) === true;
+      try {
+        const liveRow = deps.getSession(peer.sessionId);
+        if (hibernated && (!liveRow || ENDED.has(liveRow.status))) {
+          const historic = (deps.history?.() ?? []).find(row => row.id === peer.sessionId) ?? liveRow;
+          if (!historic) fail(404, 'recipient-not-found');
+          checked = deps.verifyHistoricalChild
+            ? await deps.verifyHistoricalChild({ parent: { ...historic, status: 'ended' }, principal: input.principal, expiresAt: input.expiresAt })
+            : await deps.authorize({ sessionId: peer.sessionId, principal: input.principal, expiresAt: input.expiresAt });
+        } else {
+          checked = await deps.authorize({ sessionId: peer.sessionId, principal: input.principal, expiresAt: input.expiresAt });
+        }
+      } catch { fail(404, 'recipient-not-found'); }
       assertOpen();
       if (!sameScope(checked, verified)) fail(409, 'scope-mismatch');
       const p = researchProvenanceOf(checked.parent);
       if (!matchesEndpoint(peer, p) || tenure(p) !== tenure(context.plan)) fail(403, 'relationship-invalid');
+      if (hibernated) void deps.wakeSupervisor?.(peer.sessionId, 'peer-message');
     }
     const fresh = peerContext(verified, context.main === true), current = workflowPeers(fresh).find(row => endpointKey(row) === endpointKey(peer));
     if (fresh.state === 'ended' || current?.state === 'ended') fail(409, 'peer-ended');
@@ -305,7 +318,8 @@ export function createResearchCommunicationService(deps) {
   function childrenPending(verified, reportingAssignment) {
     return (deps.listSessions?.() ?? []).some(child => {
       const p = researchProvenanceOf(child);
-      if (p?.parentSessionId !== verified.parent.id || p.charterHash !== verified.charterHash || p.adoptionId !== verified.adoptionId) return false;
+      if (!p || isPersistentSupervisorProvenance(p)) return false;
+      if (p.parentSessionId !== verified.parent.id || p.charterHash !== verified.charterHash || p.adoptionId !== verified.adoptionId) return false;
       // reportAssignment checks the durable plan, including failures and clean
       // cancellations. Direct children still need their own completion receipt.
       if (reportingAssignment && p.dispatchId && p.taskId &&
@@ -316,7 +330,8 @@ export function createResearchCommunicationService(deps) {
   function childrenRunning(verified) {
     return (deps.listSessions?.() ?? []).some(child => {
       const p = researchProvenanceOf(child);
-      return p?.parentSessionId === verified.parent.id && p.charterHash === verified.charterHash && p.adoptionId === verified.adoptionId
+      if (!p || isPersistentSupervisorProvenance(p)) return false;
+      return p.parentSessionId === verified.parent.id && p.charterHash === verified.charterHash && p.adoptionId === verified.adoptionId
         && (!ENDED.has(child.status) || (child.dataUnavailable && child.live !== false)) && !deps.isAssignmentCompleted?.(p.spawnToken)
         && ![...messages.values()].some(row => row.spawnToken === p.spawnToken && TERMINAL.has(row.status) && !row.resumedBy);
     }) || deps.childrenPending?.(verified.parent.id) === true;
@@ -393,7 +408,12 @@ export function createResearchCommunicationService(deps) {
       if (saved.deliveredAt || saved.processedAt || saved.resolvedBy || saved.expiredAt || peerSettled(saved)) continue;
       if (saved.lastSentAt && now().getTime() - Date.parse(saved.lastSentAt) < 30_000) continue;
       const source = deps.getSession(saved.from), target = deps.getSession(saved.to);
-      if (!target || ENDED.has(target.status) || target.dataUnavailable) continue;
+      if (!target || ENDED.has(target.status) || target.dataUnavailable) {
+        if (deps.isHibernatedSupervisor?.(saved.to) === true) {
+          void deps.wakeSupervisor?.(saved.to, 'deliver-message');
+        }
+        continue;
+      }
       try {
         if (isPeer(saved)) {
           if (!saved.boundAt) continue;
@@ -473,7 +493,7 @@ export function createResearchCommunicationService(deps) {
   async function handle(input) {
     const verified = await actor(input), body = input.body;
     const allowed = new Set(['sessionId', 'action', 'requestId', 'to', 'kind', 'summary', 'evidence', 'messageId', 'status', 'cursor',
-      'intent', 'crossPlan', 'limit', 'title', 'category', 'tags']);
+      'intent', 'crossPlan', 'limit', 'title', 'category', 'tags', 'disputes', 'supersedes']);
     if (Object.keys(body).some(key => !allowed.has(key))) fail(400, 'unknown-field');
     if (body.action === 'blackboard') {
       if (body.limit !== undefined && (!Number.isSafeInteger(body.limit) || body.limit < 1 || body.limit > 50)) fail(400, 'limit-invalid');
@@ -495,7 +515,7 @@ export function createResearchCommunicationService(deps) {
       persist({ ...saved, processedAt: saved.processedAt ?? now().toISOString() });
       return { status: 'ok', tool: 'research_communication', acknowledged: saved.id, replyRequired: saved.kind === 'request' && !saved.resolvedBy && !peerSettled(saved) };
     }
-    if (!['send', 'reply', 'report'].includes(body.action) || !ID.test(body.requestId ?? '') || !text(body.summary, 4000)) fail(400, 'message-invalid');
+    if (!['send', 'reply', 'report'].includes(body.action) || !ID.test(body.requestId ?? '') || !text(body.summary, 16000)) fail(400, 'message-invalid');
     if (body.intent !== undefined && !INTENTS.includes(body.intent)) fail(400, 'intent-invalid');
     if (body.crossPlan !== undefined && typeof body.crossPlan !== 'boolean') fail(400, 'cross-plan-invalid');
     const evidence = body.evidence ?? [];

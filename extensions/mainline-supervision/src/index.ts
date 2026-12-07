@@ -6,6 +6,8 @@ import { REVIEW_SCHEMA, validReview, operationDecision, humanChannel, validateLo
 import { prepareExactInput, consumeExactInput } from './exact-input.mjs';
 export { REVIEW_SCHEMA, validReview } from './policy.mjs';
 import { readResearchAccessModeContext, researchAccessModeGuidance } from '../../research-loop/src/access-mode.mjs';
+import { createActionDiffTracker } from './action-diff.mjs';
+import { detectGoalHermesState, isPersistentSupervisorSession, postSupervisionEvent, postSupervisorReportState, fetchSupervisionStatus } from './host-bridge.mjs';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -24,6 +26,42 @@ const READY = 'subagents:rpc:v1:ready';
 const REPLY = 'subagents:rpc:v1:reply:';
 const OWN_TOOL = 'mainline_supervision';
 const ROLE = 'research-mainline-supervisor';
+
+function extractToolResultText(content: any): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part: any) => (typeof part === 'string' ? part : (part?.type === 'text' && typeof part.text === 'string' ? part.text : '')))
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function formatPersistentStatusLabel(res: any): string {
+  if (typeof res?.statusText === 'string' && res.statusText.trim()) return res.statusText.trim();
+  const sup = res?.supervision;
+  if (typeof sup?.statusText === 'string' && sup.statusText.trim()) return sup.statusText.trim();
+  const status = typeof sup?.status === 'string' ? sup.status : (typeof res?.status === 'string' ? res.status : '');
+  const cat = typeof sup?.diagnosis?.category === 'string' ? sup.diagnosis.category : '';
+  const labels: Record<string, string> = {
+    provisioning: '常驻启动中',
+    monitoring: '常驻监督中',
+    standby: cat === 'ON_TRACK' ? '常驻待命 · 正常推进'
+      : cat === 'GOAL_COMPLETED' ? '常驻待命 · 目标已达成'
+      : cat === 'MAIN_ASSERTED_COMPLETE' ? '常驻待命 · 主控确认完成'
+      : '常驻待命',
+    hibernated: '常驻休眠（按需唤醒）',
+    waiting_external: '等待外部资源（自动复查）',
+    escalated: cat ? `已介入协调（${cat}）` : '已介入协调',
+    stalled: '停滞熔断（等待新变化/人工）',
+    retired: '已交接',
+    disabled: '已停用',
+  };
+  const base = labels[status] ?? '常驻监控中';
+  const suffix = sup?.activeGoalHermes === true ? ' · Goal循环中' : '';
+  return `主线监督：${base}${suffix}`;
+}
 // Read only a fixed, bounded local artifact, rejecting symlinks at every ancestor.
 function safeJSON(file: string): any {
   const absolute = path.resolve(file);
@@ -74,6 +112,33 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
   const early = new Map<string, any>();
   const deniedCalls = new Set<string>();
   const pendingRPC = new Map<string, { off: () => void; reject: (error: Error) => void }>();
+  const hostBridgeEnabled = options.disableHostBridge !== true
+    && (options.enableHostBridge === true || !options.Store || Boolean(options.hostBridge));
+  const bridge = {
+    detectGoalHermesState: options.hostBridge?.detectGoalHermesState ?? detectGoalHermesState,
+    isPersistentSupervisorSession: options.hostBridge?.isPersistentSupervisorSession ?? isPersistentSupervisorSession,
+    postSupervisionEvent: options.hostBridge?.postSupervisionEvent
+      ?? ((args: any) => postSupervisionEvent({ ...args, fetchImpl: options.fetchImpl, authOptions: options.authOptions, resolveAuth: options.resolveAuth })),
+    postSupervisorReportState: options.hostBridge?.postSupervisorReportState
+      ?? ((args: any) => postSupervisorReportState({ ...args, fetchImpl: options.fetchImpl, authOptions: options.authOptions, resolveAuth: options.resolveAuth })),
+    fetchSupervisionStatus: options.hostBridge?.fetchSupervisionStatus
+      ?? ((args: any) => fetchSupervisionStatus({ ...args, fetchImpl: options.fetchImpl, authOptions: options.authOptions, resolveAuth: options.resolveAuth })),
+  };
+  let persistentHostActive = false;
+  let persistentSupervisorSelf = false;
+  let liveSupervisionLabel: string | null = null;
+  let actionDiffTracker = createActionDiffTracker();
+  const applyHostSupervisionResponse = (res: any) => {
+    if (!res || res.ok !== true) return;
+    if (res.persistentSupervisorActive === true) {
+      persistentHostActive = true;
+      liveSupervisionLabel = formatPersistentStatusLabel(res);
+      if (!disposed) ctx?.ui?.setStatus?.('mainline-supervision', liveSupervisionLabel);
+    } else if (res.persistentSupervisorActive === false) {
+      persistentHostActive = false;
+      liveSupervisionLabel = null;
+    }
+  };
   // autoApprove used to be memory-only, so every process restart silently reverted an
   // explicit user toggle (and stale processes kept pre-deploy defaults). Persist the
   // human choice per project; env/options explicit false always wins over a stale sidecar.
@@ -98,6 +163,7 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
     captureFault = false;
     turnHadWork = false;
     turnHadCheckpoint = false;
+    actionDiffTracker = createActionDiffTracker({ cwd: nextCwd });
     loadAutoApproveForCwd(nextCwd);
     store = new Store(cwd);
   }
@@ -109,7 +175,7 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
   const update = () => {
     if (!store || disposed) return;
     try {
-      const s = state(), text = store.statusText();
+      const s = state(), text = (persistentHostActive && liveSupervisionLabel) ? liveSupervisionLabel : store.statusText();
       ctx?.ui?.setStatus?.('mainline-supervision', text);
       pi.events.emit('mainline-supervision:status', { cwd, enabled: s.enabled, authorized: s.authorized, blocked: s.blocked, reviewActivity: s.reviewActivity, reviewHealth: s.reviewHealth, statusText: text });
     } catch {
@@ -286,7 +352,7 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
     } finally { launching = false; }
   };
   const schedule = () => {
-    if (scheduled || disposed) return;
+    if (scheduled || disposed || persistentHostActive || persistentSupervisorSelf) return;
     scheduled = true;
     detach(async () => { scheduled = false; await launch(); });
   };
@@ -318,7 +384,7 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
   };
   const parameters = {
     type: 'object', additionalProperties: false, required: ['action'], properties: {
-      action: { type: 'string', enum: ['configure', 'status', 'pause', 'resume', 'check', 'checkpoint', 'correction', 'capture', 'allow_operation', 'decision', 'auto_approve'] },
+      action: { type: 'string', enum: ['configure', 'status', 'pause', 'resume', 'check', 'checkpoint', 'correction', 'capture', 'allow_operation', 'decision', 'auto_approve', 'report_state'] },
       enabled: { type: 'boolean' },
       stageId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$' }, kind: { type: 'string', enum: CHECKPOINT_KINDS },
       toolName: { type: 'string', enum: ['bash', 'bg_run'] }, operationInput: { type: 'object' },
@@ -329,10 +395,33 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
       runIds: { type: 'array', maxItems: 4, items: { type: 'string', pattern: '^[a-f0-9-]{36}$' } },
       coreText: { type: 'string', maxLength: 65536 }, approvedPaths: { type: 'array', maxItems: 256, items: { type: 'string' } },
       authorized: { type: 'boolean' }, text: { type: 'string', maxLength: 16000 }, evidencePaths: { type: 'array', maxItems: 100, items: { type: 'string' } },
+      category: { type: 'string', enum: ['ON_TRACK', 'GOAL_COMPLETED', 'SELF_STOPPED', 'RESOURCE_EXTERNAL_WAIT', 'RESOURCE_HARD_BLOCK', 'CHARTER_DRIFT_BY_USER', 'METHOD_DEADLOCK', 'CAPABILITY_REPLAN', 'MAIN_ASSERTED_COMPLETE', 'LIP_SERVICE_STALL'] },
+      summary: { type: 'string', maxLength: 8000 },
+      evidence: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 1024 } },
+      nextAction: { type: 'string', maxLength: 2000 },
+      externalWaitMinutes: { type: 'number', minimum: 0, maximum: 1440 },
+      externalWaitReason: { type: 'string', maxLength: 2000 },
+      targetSessionIds: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 128 } },
+      fused: { type: 'boolean' },
     },
   };
   const act = async (params: any, toolCtx: any, humanCommand = false) => {
     ctx = toolCtx;
+    if (params.action === 'report_state') {
+      if (!bridge.isPersistentSupervisorSession(toolCtx)) {
+        throw new Error('Only the persistent research-mainline-supervisor session may call report_state');
+      }
+      const report: Record<string, any> = {};
+      for (const key of ['category', 'summary', 'evidence', 'nextAction', 'externalWaitMinutes', 'externalWaitReason', 'targetSessionIds', 'fused']) {
+        if (params[key] !== undefined) report[key] = params[key];
+      }
+      const res = await bridge.postSupervisorReportState({ ctx: toolCtx, report });
+      if (!res?.ok) {
+        throw new Error(`Supervisor report_state failed: ${res?.error ?? 'supervision-bridge-unavailable'}`);
+      }
+      const snapshot = res.supervision ?? res.data ?? res;
+      return { content: [{ type: 'text' as const, text: JSON.stringify(snapshot) }], details: snapshot };
+    }
     ensureCwd(ctx.cwd);
     if (params.action === 'configure') {
       // An agent cannot replace an existing frozen core or revoke consent to evade a gate.
@@ -360,6 +449,16 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
     else if (params.action === 'checkpoint') {
       const added = store.recordCheckpoint({ stageId: params.stageId, kind: params.kind });
       if (added.changed) turnHadCheckpoint = true;
+      if (hostBridgeEnabled && persistentHostActive && !persistentSupervisorSelf) {
+        const cpGen = generation;
+        void Promise.resolve().then(() => bridge.postSupervisionEvent({
+          ctx: toolCtx,
+          eventType: 'checkpoint',
+          payload: { stageId: params.stageId, kind: params.kind },
+        })).then((res: any) => {
+          if (!disposed && cpGen === generation) applyHostSupervisionResponse(res);
+        }).catch(() => {});
+      }
       // Dispatch only after the foreground stage has actually settled, merging all pending checkpoints.
     }
     else if (params.action === 'correction') store.recordCorrection({ text: params.text, evidencePaths: params.evidencePaths ?? [] });
@@ -405,10 +504,10 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
     }
     else if (params.action !== 'status') throw new Error('Unknown supervision action');
     update();
-    const st = { ...(state() ?? {}), autoApprove, runtimePolicy };
+    const st = { ...(state() ?? {}), autoApprove, runtimePolicy, ...(persistentHostActive ? { persistentSupervisorActive: true, liveSupervisionLabel } : {}) };
     return { content: [{ type: 'text' as const, text: JSON.stringify(st) }], details: st };
   };
-  pi.registerTool({ name: OWN_TOOL, label: 'Mainline supervision', description: 'Proportional research mainline supervision. Direction is separate from scientific acceptance; risks, missing evidence and review failures do not freeze a project. Only grounded OFF_TRACK paths pause. capture has fixed-source UI consent; allow_operation records one human-authorized bounded local check; decision records a scoped human disposition without erasing history. Native task permissions, data/egress/resource safety and no unsupported publication remain independent. Evidence accumulates within a stage; only a genuine checkpoint (stable conceptual stageId + plan_change/scope_change/stage_complete/drift_signal) may trigger automatic review. Never checkpoint routine edits, tests, bookkeeping, capture or completion cleanup; identical stage/kind is deduplicated across sessions. Tool check only consumes existing review/checkpoints; human slash check may request one new-material review. Do not create per-turn/timestamp stage IDs.', parameters: parameters as any,
+  pi.registerTool({ name: OWN_TOOL, label: 'Mainline supervision', description: 'Proportional research mainline supervision. Direction is separate from scientific acceptance; risks, missing evidence and review failures do not freeze a project. Only grounded OFF_TRACK paths pause. capture has fixed-source UI consent; allow_operation records one human-authorized bounded local check; decision records a scoped human disposition without erasing history. Native task permissions, data/egress/resource safety and no unsupported publication remain independent. Evidence accumulates within a stage; only a genuine checkpoint (stable conceptual stageId + plan_change/scope_change/stage_complete/drift_signal) may trigger automatic review. Never checkpoint routine edits, tests, bookkeeping, capture or completion cleanup; identical stage/kind is deduplicated across sessions. Tool check only consumes existing review/checkpoints; human slash check may request one new-material review. Do not create per-turn/timestamp stage IDs. Only the tenure-persistent research-mainline-supervisor session may call action="report_state" to record structured supervision diagnoses and optional externalWaitMinutes schedules.', parameters: parameters as any,
     async execute(_id: string, params: any, _signal: any, _update: any, toolCtx: any) { return act(params, toolCtx); } });
   pi.registerCommand('mainline-supervision', { description: 'status | pause | resume | check | auto-approve [on/off]; configure/correction via mainline_supervision tool', async handler(args: string, commandCtx: any) {
     const input = args.trim() || 'status';
@@ -437,11 +536,27 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
   });
   pi.on('session_start', (_event: any, sessionCtx: any) => {
     generation++; completionWake = false; turnHadWork = false; turnHadCheckpoint = false; gateMessageKey = undefined; captureFault = false;
+    persistentHostActive = false; persistentSupervisorSelf = false; liveSupervisionLabel = null;
     ctx = sessionCtx; loadAutoApproveForCwd(ctx.cwd); store = new Store(cwd); disposed = false; warnedRequest = undefined;
+    actionDiffTracker = createActionDiffTracker({ cwd });
     clearInterval(timer);
     timer = setInterval(() => detach(reconcile), options.reconcileIntervalMs ?? 5000); timer.unref?.();
     update(); // Restore only; opening a project is not new evidence or a model-call trigger.
     detach(reconcile);
+    if (hostBridgeEnabled) {
+      persistentSupervisorSelf = bridge.isPersistentSupervisorSession(sessionCtx);
+      if (!persistentSupervisorSelf) {
+        const startGen = generation;
+        const goalState = bridge.detectGoalHermesState(sessionCtx);
+        void Promise.resolve().then(() => bridge.postSupervisionEvent({
+          ctx: sessionCtx,
+          eventType: 'session_start',
+          payload: { goalHermesActive: goalState.active, goalHermesStatus: goalState.status },
+        })).then((res: any) => {
+          if (!disposed && startGen === generation) applyHostSupervisionResponse(res);
+        }).catch(() => {});
+      }
+    }
   });
   const resourceWaitTimeoutMs = typeof options.resourceWaitTimeoutMs === 'number'
     ? Math.max(0, options.resourceWaitTimeoutMs)
@@ -481,7 +596,27 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
 
   pi.on('tool_call', (event: any, callCtx: any) => {
     ctx = callCtx;
-    if (humanChannel(event.toolName)) return; // Never load damaged state or capture before permitting human input.
+    const recordAllowedCall = () => {
+      try {
+        actionDiffTracker.recordToolCall({
+          toolName: event.toolName,
+          toolCallId: event.toolCallId,
+          input: event.input,
+          cwd: callCtx?.cwd ?? cwd,
+        });
+      } catch { /* Action diff tracking never interrupts tool execution. */ }
+    };
+    const trackToolOutcome = (outcome: any) => {
+      if (outcome && typeof outcome.then === 'function') {
+        return outcome.then((res: any) => {
+          if (!res?.block) recordAllowedCall();
+          return res;
+        });
+      }
+      if (!outcome?.block) recordAllowedCall();
+      return outcome;
+    };
+    if (humanChannel(event.toolName)) { recordAllowedCall(); return; } // Never load damaged state or capture before permitting human input.
     let s: any;
     try {
       ensureCwd(callCtx.cwd);
@@ -493,7 +628,7 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
       capture({ type: 'tool_call', toolName: event.toolName, toolCallId: event.toolCallId, input: event.input, isError: true, gateDenied: true });
       return { block: true, reason };
     };
-    if (!store) return observationTool(event.toolName, event.input) || coordinationTool(event.toolName, event.input) || isSubagentTool(event.toolName) ? undefined : deny('当前项目监督状态无法初始化；观察、研究通信、子代理与人工通道仍可用，未默许新执行。');
+    if (!store) return trackToolOutcome(observationTool(event.toolName, event.input) || coordinationTool(event.toolName, event.input) || isSubagentTool(event.toolName) ? undefined : deny('当前项目监督状态无法初始化；观察、研究通信、子代理与人工通道仍可用，未默许新执行。'));
 
     const runDecision = (currentState: any, decision: any): any => {
       if (!decision.allow && decision.confirmable) {
@@ -602,21 +737,33 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
     const decision = operationDecision(store, s, event);
     if (!decision.allow && decision.resourceBlocked === true && resourceWaitTimeoutMs > 0) {
       const callGeneration = generation;
-      return waitForResourceGate(callCtx, callGeneration).then((recovered: any) => {
+      return trackToolOutcome(waitForResourceGate(callCtx, callGeneration).then((recovered: any) => {
         if (!recovered.ok || disposed || callGeneration !== generation) {
           return deny(resourceDenyMessage(decision.reason, recovered));
         }
         let latest: any;
         try { latest = state(); } catch { return deny(decision.reason); }
         return runDecision(latest, operationDecision(store, latest, event));
-      });
+      }));
     }
-    return runDecision(s, decision);
+    return trackToolOutcome(runDecision(s, decision));
   });
   pi.on('tool_result', (event: any, resultCtx: any) => {
     ctx = resultCtx;
     try { ensureCwd(resultCtx.cwd); } catch { captureFault = true; return; }
     const gateDenied = deniedCalls.delete(event.toolCallId);
+    if (!gateDenied) {
+      try {
+        actionDiffTracker.recordToolResult({
+          toolName: event.toolName,
+          toolCallId: event.toolCallId,
+          input: event.input,
+          isError: event.isError === true,
+          resultText: extractToolResultText(event.content),
+          cwd: resultCtx?.cwd ?? cwd,
+        });
+      } catch { /* Action diff tracking never interrupts tool_result handling. */ }
+    }
     capture({ type: 'tool_result', toolName: event.toolName, toolCallId: event.toolCallId, input: event.input,
       result: { content: event.content, details: event.details }, isError: event.isError, gateDenied });
     if (['write', 'edit'].includes(event.toolName) && /(?:^|\/)(?:plan|progress)[^/]*\.(?:md|json)$/i.test(String(event.input?.path ?? '')))
@@ -626,25 +773,67 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
     ctx = endCtx;
     const final = [...(event.messages ?? [])].reverse().find((m: any) => m.role === 'assistant');
     const text = final && Array.isArray(final.content) ? final.content.filter((p: any) => p.type === 'text').map((p: any) => p.text).join('\n') : '';
+    if (text) actionDiffTracker.setAssistantSummary(text);
     // Completion wakes must not create a recursive new review from assistant summaries.
     if (text && !completionWake && turnHadWork) capture({ type: 'stage_result', text });
     turnHadWork = false;
     // Capture only here. Dispatch at final settlement, after native headless drain/recovery hooks.
     // Returning synchronously never holds the foreground busy for the review.
   });
-  pi.on('agent_settled', () => {
+  pi.on('agent_settled', (_event?: any, settledCtx?: any) => {
+    const targetCtx = settledCtx ?? ctx;
+    const actionDiff = actionDiffTracker.finishTurn();
+    if (hostBridgeEnabled) {
+      persistentSupervisorSelf = bridge.isPersistentSupervisorSession(targetCtx);
+      if (!persistentSupervisorSelf) {
+        const settledGen = generation;
+        const goalState = bridge.detectGoalHermesState(targetCtx);
+        void Promise.resolve().then(() => bridge.postSupervisionEvent({
+          ctx: targetCtx,
+          eventType: 'turn_settled',
+          payload: {
+            actionDiff,
+            goalHermesActive: goalState.active,
+            goalHermesStatus: goalState.status,
+          },
+        })).then((res: any) => {
+          if (!disposed && settledGen === generation) applyHostSupervisionResponse(res);
+        }).catch(() => {});
+      }
+    }
     // Settlement is only a safe dispatch boundary, not a reason for review. Completion wakes never cascade.
-    if (!completionWake || turnHadCheckpoint) schedule();
+    if (!persistentHostActive && !persistentSupervisorSelf && (!completionWake || turnHadCheckpoint)) schedule();
     turnHadCheckpoint = false;
   });
   pi.on('before_agent_start', (event: any, startCtx: any) => {
     turnHadWork = false; turnHadCheckpoint = false;
     const prompt = typeof event.prompt === 'string' ? event.prompt : '';
+    const isInternalHostWake = /^\[(?:research_communication|research_dispatch|mainline-supervision|mainline-supervisor-wakeup)\b/.test(prompt.trim());
     completionWake = event.messageType === 'custom' || prompt.startsWith('Subagent updates above.')
       || /^Background task(?:s)? (?:completed|failed|stopped|paused)/.test(prompt)
       || prompt.includes('<background-task-notification>');
     ctx = startCtx;
     try { ensureCwd(startCtx.cwd); update(); } catch { captureFault = true; }
+    const turnInfo = actionDiffTracker.startTurn({ prompt, isCompletionWake: completionWake || isInternalHostWake });
+    if (hostBridgeEnabled) {
+      persistentSupervisorSelf = bridge.isPersistentSupervisorSession(startCtx);
+      if (!persistentSupervisorSelf && !completionWake && !isInternalHostWake && turnInfo.promptExcerpt) {
+        const startGen = generation;
+        const goalState = bridge.detectGoalHermesState(startCtx);
+        void Promise.resolve().then(() => bridge.postSupervisionEvent({
+          ctx: startCtx,
+          eventType: 'user_prompt',
+          payload: {
+            promptExcerpt: turnInfo.promptExcerpt,
+            hadUserStopIntent: turnInfo.hadUserStopIntent,
+            goalHermesActive: goalState.active,
+            goalHermesStatus: goalState.status,
+          },
+        })).then((res: any) => {
+          if (!disposed && startGen === generation) applyHostSupervisionResponse(res);
+        }).catch(() => {});
+      }
+    }
     let current: any; try { current = state(); } catch { current = { enabled: true, reviewHealth: { status: 'BLIND_SPOT' } }; }
     let accessPrompt: string | undefined;
     try {
@@ -663,7 +852,8 @@ export function createMainlineAdapter(pi: ExtensionAPI, options: any = {}) {
     if (accessPrompt !== undefined) return { systemPrompt: accessPrompt };
   });
   pi.on('session_shutdown', () => {
-    disposed = true; clearInterval(timer); completionOff?.(); completionOff = undefined; readyOff();
+    disposed = true; persistentHostActive = false; persistentSupervisorSelf = false; liveSupervisionLabel = null;
+    clearInterval(timer); completionOff?.(); completionOff = undefined; readyOff();
     for (const p of pendingRPC.values()) { p.off(); p.reject(new Error('Session shutdown')); }
     pendingRPC.clear(); early.clear(); deniedCalls.clear();
   });

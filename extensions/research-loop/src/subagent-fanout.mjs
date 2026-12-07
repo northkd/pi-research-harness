@@ -4,6 +4,8 @@ import { freemem, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mergeDelegationEventRestrictions, tierModelCandidates } from './delegation-policy.mjs';
+import { getActiveRouterDecision } from './dispatch-router-state.mjs';
+import { readResearchAccessModeContext } from './access-mode.mjs';
 import { readWorkbenchRecordContext } from './workbench-context.mjs';
 import { spawnResearchWorkflow } from './workflow-launch.mjs';
 
@@ -15,7 +17,10 @@ const tiers = ['worker', 'commander', 'intelligence'];
 const modelPattern = '^[^/\\s]+/[^\\s]+$';
 const isDelegation = name => name === 'subagent' || name === 'subagent_fanout';
 const isReviewer = role => role === 'reviewer' || role === 'evidence-auditor';
+const isWebExplore = name => name === 'web_search' || name === 'fetch_content';
 const codeFile = /\.(?:py|tsx?|js|mjs|cjs|sh|rs|go|c|cc|cpp|h|hpp|java|json|ya?ml|toml|css|html|sql)$/i;
+const researchDocFile = /\.(?:md|tex)$/i;
+const skippedDocBase = /^(?:readme|changelog|license|contributing|code_of_conduct|security|agents|claude|gemini)\.md$/i;
 const readOnly = 'Read-only inspection. Do not modify files or run state-changing commands.';
 
 function availableMemoryMiB() {
@@ -78,9 +83,28 @@ function receipt(details) {
   return { content: [{ type: 'text', text: JSON.stringify(details) }], details };
 }
 
+function normalizeTargetList(single, plural) {
+  const raw = Array.isArray(plural) ? plural : single !== undefined ? [single] : [];
+  const items = raw
+    .filter(value => typeof value === 'string')
+    .map(value => value.trim().replace(/\s+/g, ' '))
+    .filter(Boolean);
+  return items.length ? [...new Set(items)].sort() : undefined;
+}
+
 function explorationKey(name, input) {
   if (['read', 'grep', 'find', 'ls'].includes(name)) {
     return JSON.stringify([path.normalize(input.path || '.'), input.pattern ?? '', input.glob ?? '']);
+  }
+  if (name === 'web_search') {
+    const queries = normalizeTargetList(input.query, input.queries);
+    if (queries) return 'web_search:' + JSON.stringify(queries);
+    return;
+  }
+  if (name === 'fetch_content') {
+    const urls = normalizeTargetList(input.url, input.urls);
+    if (urls) return 'fetch_content:' + JSON.stringify(urls);
+    return;
   }
   if (name !== 'bash' || typeof input.command !== 'string') return;
   const command = input.command.trim().replace(/[ \t]+/g, ' ');
@@ -127,13 +151,15 @@ function requestsReview(name, input) {
 }
 
 function editedPath(cwd, raw) {
-  if (typeof raw !== 'string') return;
+  if (typeof cwd !== 'string' || !cwd || typeof raw !== 'string') return;
   // Pi's edit/write tools expand @paths, tilde, file URLs and pasted Unicode spaces.
   let target = raw.replace(/^@/, '').replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, ' ');
   if (target.startsWith('~/')) target = path.join(homedir(), target.slice(2));
   if (target.startsWith('file://')) target = fileURLToPath(target);
   const file = path.relative(cwd, path.resolve(cwd, target));
-  if (codeFile.test(file) && !file.split(path.sep).includes('.pi')) return file;
+  if (file.split(path.sep).includes('.pi')) return;
+  if (codeFile.test(file)) return file;
+  if (researchDocFile.test(file) && !skippedDocBase.test(path.basename(file))) return file;
 }
 
 export function registerSubagentFanout(pi, options = {}) {
@@ -144,9 +170,29 @@ export function registerSubagentFanout(pi, options = {}) {
     const id = key(ctx);
     if (!sessions.has(id)) sessions.set(id, {
       targets: new Set(), edits: [], sequence: 0, explicit: new Map(), brakeTriggeredThisTurn: 0,
-      hasFanout: options.defaultActive === true, hasSubagent: false,
+      turnDelegated: false, hasFanout: options.defaultActive === true, hasSubagent: false,
     });
     return sessions.get(id);
+  }
+  function isRestricted(ctx, state, record) {
+    const resolved = record !== undefined ? record : (options.readWorkbenchRecordContext ?? readWorkbenchRecordContext)(ctx, options);
+    const fullAccess = (options.readResearchAccessModeContext ?? readResearchAccessModeContext)(ctx)?.profile?.mode === 'full-access';
+    return state.restrictions?.readOnly === true || (!fullAccess && resolved?.researchSession?.readOnly === true);
+  }
+  function recommendBatchCall(state, { kind, route }) {
+    const role = kind === 'web' ? 'researcher' : kind === 'write' ? 'worker' : 'scout';
+    const pair = kind === 'web'
+      ? ['Research <first query or URL>', 'Research <second query or URL>']
+      : kind === 'write'
+        ? ['Complete <first independent deliverable>', 'Complete <second independent deliverable>']
+        : ['Inspect <first target>', 'Inspect <second target>'];
+    if (route === 'subagent_parallel' && state.hasSubagent) {
+      return `subagent({ workflow: "parallel", args: { tasks: [{ agent: ${JSON.stringify(role)}, task: ${JSON.stringify(pair[0])} }, { agent: "reviewer", task: "Review <second angle>" }] }, model: ${JSON.stringify(tierModelCandidates('worker')[0])}, async: true, options: { context: "fresh" } })`;
+    }
+    if (state.hasFanout) {
+      return `subagent_fanout({ role: ${JSON.stringify(role)}, tasks: [${JSON.stringify(pair[0])}, ${JSON.stringify(pair[1])}] })`;
+    }
+    return `subagent({ workflow: "parallel", args: { tasks: [{ agent: ${JSON.stringify(role)}, task: ${JSON.stringify(pair[0])} }, { agent: ${JSON.stringify(role)}, task: ${JSON.stringify(pair[1])} }] }, model: ${JSON.stringify(tierModelCandidates('worker')[0])}, async: true, options: { context: "fresh" } })`;
   }
   const tool = {
     name: 'subagent_fanout', label: 'Subagent fan-out',
@@ -172,7 +218,7 @@ export function registerSubagentFanout(pi, options = {}) {
         || concurrency !== undefined && (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 5)
         || worktree !== undefined && typeof worktree !== 'boolean') return receipt({ status: 'blocked', error: 'invalid-parameters' });
       const record = (options.readWorkbenchRecordContext ?? readWorkbenchRecordContext)(ctx, options);
-      const restricted = session(ctx).restrictions?.readOnly || record?.researchSession?.readOnly === true;
+      const restricted = isRestricted(ctx, session(ctx), record);
       if (restricted && role === 'worker') return receipt({ status: 'blocked', error: 'read-only-mode' });
       const memAvailableMiB = (options.readAvailableMemoryMiB ?? availableMemoryMiB)();
       const isChild = typeof options.isMultiAgentChild === 'function' ? options.isMultiAgentChild(ctx)
@@ -199,6 +245,7 @@ export function registerSubagentFanout(pi, options = {}) {
     state.hasFanout = Array.isArray(selected) ? selected.includes('subagent_fanout') : options.defaultActive === true;
     state.hasSubagent = Array.isArray(selected) && selected.includes('subagent');
     state.brakeTriggeredThisTurn = 0;
+    state.turnDelegated = false;
     state.wake = event.messageType === 'custom' || /^(?:Subagent updates above\.|Background task)|<background-task-notification>/.test(event.prompt ?? '');
   });
   pi.on('tool_call', (event, ctx) => {
@@ -206,19 +253,40 @@ export function registerSubagentFanout(pi, options = {}) {
     const state = session(ctx), input = event.input ?? {};
     if (isDelegation(event.toolName)) {
       state.targets.clear();
+      state.turnDelegated = true;
       if (requestsReview(event.toolName, input)) state.explicit.set(event.toolCallId, reviewSnapshot(state, ctx.cwd));
       return;
     }
+    if (event.toolName === 'research_dispatch' && ['plan', 'delegate', 'reopen'].includes(input.action)) {
+      state.turnDelegated = true;
+      return;
+    }
     if (!state.hasFanout && !state.hasSubagent) return;
+    const routerDecision = getActiveRouterDecision(ctx?.sessionManager?.getSessionId?.());
+    const routerSubagentRoute = !state.wake && !state.turnDelegated
+      && (routerDecision?.route === 'subagent_fanout' || routerDecision?.route === 'subagent_parallel')
+      ? routerDecision.route
+      : undefined;
+    if (routerSubagentRoute && !state.brakeTriggeredThisTurn && ['write', 'edit'].includes(event.toolName)
+        && editedPath(ctx.cwd, input.path) && !isRestricted(ctx, state)) {
+      state.brakeTriggeredThisTurn++;
+      const call = recommendBatchCall(state, { kind: 'write', route: routerSubagentRoute });
+      return { block: true, reason: `This turn was routed to ${routerSubagentRoute}. Dispatch independent subtasks with ${call} before writing directly, or proceed directly if this step is genuinely indivisible.` };
+    }
     const target = explorationKey(event.toolName, input);
     if (!target || state.targets.has(target)) return;
     state.targets.add(target);
-    if (!state.brakeTriggeredThisTurn && state.targets.size >= (options.serialExploreThreshold ?? 5)) {
+    const defaultThreshold = options.serialExploreThreshold ?? 5;
+    const threshold = routerSubagentRoute
+      ? Math.min(defaultThreshold, options.routedExploreThreshold ?? 2)
+      : defaultThreshold;
+    if (!state.brakeTriggeredThisTurn && state.targets.size >= threshold) {
       state.brakeTriggeredThisTurn++;
-      const call = state.hasFanout
-        ? 'subagent_fanout({ role: "scout", tasks: ["Inspect <first target>", "Inspect <second target>"] })'
-        : `subagent({ workflow: "parallel", args: { tasks: [{ agent: "scout", task: "Inspect <first target>" }, { agent: "scout", task: "Inspect <second target>" }] }, model: ${JSON.stringify(tierModelCandidates('worker')[0])}, async: true, options: { context: "fresh" } })`;
-      return { block: true, reason: `Batch remaining independent inspections with ${call}. You can continue a dependent inspection directly.` };
+      const kind = isWebExplore(event.toolName) ? 'web' : 'local';
+      const call = recommendBatchCall(state, { kind, route: routerSubagentRoute });
+      const prefix = routerSubagentRoute ? `This turn was routed to ${routerSubagentRoute}. ` : '';
+      const subject = kind === 'web' ? 'independent research' : 'independent inspections';
+      return { block: true, reason: `${prefix}Batch remaining ${subject} with ${call}. You can continue a dependent inspection directly.` };
     }
   });
   pi.on('tool_result', (event, ctx) => {

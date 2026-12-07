@@ -145,6 +145,20 @@ export async function createResearchHost(config, options = {}) {
     beforeLaunch,
     joinParticipant: workbench.join,
     detachParticipant: workbench.detach,
+    resumeSession: async (session) => {
+      try {
+        await sessions.createSession({ cwd: session.cwd, sessionId: session.id, sessionFile: session.sessionFile, resume: true });
+        return { success: true };
+      } catch (error) {
+        return { success: false, message: String(error?.message ?? error) };
+      }
+    },
+    isSessionProcessGone: id => !sessions.getSession(id)?.live,
+    terminateSession: async id => {
+      try { await sessions.terminate(id); return { terminated: true, outcome: 'terminated' }; }
+      catch { return { terminated: false, outcome: 'failed' }; }
+    },
+    autoProvisionSupervisor: options.autoProvisionSupervisor ?? false,
   });
   workbench.setParticipationGuard(services.collaboration.assertParticipationAllowed);
   const retirement = createResearchRetirementService({

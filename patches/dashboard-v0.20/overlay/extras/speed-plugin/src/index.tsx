@@ -1008,6 +1008,6 @@ export function SpeedHeaderPill() {
 export { billingPeriod } from "./billing-period.js";
 export { FolderBillingCost, SessionBillingCost, SessionCost } from "./SessionCost.js";
 export type { BillingPeriod, BillingReport, BillingReportDirectory, BillingReportSession, BillingSummary, ModelUsageSummary } from "./types.js";
-export type { SpeedMonitorState } from "./useSpeedStats.js";
+export type { SessionStatsTarget, SpeedMonitorState } from "./useSpeedStats.js";
 export type { ActiveGeneration, SpeedRecord, SpeedStatsResponse };
-export { useSpeedStats };
+export { useSessionStats, useSessionStatsSnapshots, useSpeedStats } from "./useSpeedStats.js";

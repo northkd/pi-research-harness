@@ -101,8 +101,8 @@ const READS = new Set(['read', 'grep', 'find', 'ls', 'bg_status', 'bg_logs', 'le
   'symbol_search', 'read_symbol', 'read_enclosing', 'effective_config', 'memory_read', 'memory_search', 'subagent_supervisor']);
 const LOCAL_VIEWS = new Set(['canvas', 'scratchpad']);
 const DISPATCH_CONTROLS = new Set(['status', 'report', 'atomic', 'cancel', 'pause', 'resume', 'reopen']);
-const COMMUNICATION_CONTROLS = new Set(['send', 'pending', 'ack', 'reply', 'report', 'status']);
-const COMMUNICATION_OBSERVATIONS = new Set(['pending', 'ack', 'status']);
+const COMMUNICATION_CONTROLS = new Set(['send', 'pending', 'ack', 'reply', 'report', 'status', 'blackboard', 'publish_finding']);
+const COMMUNICATION_OBSERVATIONS = new Set(['pending', 'ack', 'status', 'blackboard']);
 const dispatchPlan = (name, input) => name === 'research_dispatch' && ['plan', 'delegate'].includes(input?.action);
 const CONTROL_ACTIONS = new Set(['status', 'debug.run', 'children.list', 'guide', 'list', 'models', 'mission.show', 'mission.list', 'interrupt', 'stop']);
 const SUBAGENT_TOOLS = new Set(['subagent', 'subagent_fanout', 'subagent_supervisor', 'subagents_enable', 'Agent', 'SubagentWorkflow']);

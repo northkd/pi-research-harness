@@ -6,6 +6,7 @@ import { createResearchCommunicationService, createResearchCommunicationStore } 
 import { createResearchCollaborationService, createResearchCollaborationStore, ResearchCollaborationError } from './research-collaboration-service.mjs';
 import { createResearchRouterStore } from './research-router-store.mjs';
 import { createResearchBlackboardService } from './research-blackboard-service.mjs';
+import { createResearchSupervisorService, createResearchSupervisorStore, ResearchSupervisorError } from './research-supervisor-service.mjs';
 
 export * from './research-session-service.mjs';
 export * from './research-dispatch-service.mjs';
@@ -14,6 +15,7 @@ export * from './research-collaboration-service.mjs';
 export * from './research-dispatch-receipts.mjs';
 export * from './research-router-store.mjs';
 export * from './research-blackboard-service.mjs';
+export * from './research-supervisor-service.mjs';
 
 const LOCAL_OWNERS = ['["host","inert-operator"]', '["urn:pi-dashboard:local-operator","local-operator"]'];
 
@@ -32,6 +34,7 @@ export function createResearchServices(deps) {
   let dispatch;
   let communication;
   let collaboration;
+  let supervisor;
   const isWaitingCoordinator = (id, tenureId) => dispatch?.isWaitingCoordinator(id, tenureId) ?? false;
   const mainPolicy = verified => managed ? collaboration.getSchedulingPolicy({ parent: verified.parent, verified }) : null;
   const router = createResearchRouterStore(path.join(deps.privateDir, 'router'));
@@ -39,6 +42,7 @@ export function createResearchServices(deps) {
     historical: scope => [...dispatch.listFindings(scope), ...communication.listFindings(scope)] });
   const harvestFinding = (scope, entry) => {
     try { blackboard.harvest(scope, entry); } catch { /* The durable dispatch or message ledger still supplies the finding. */ }
+    try { supervisor?.onFindingPublished?.({ scope, finding: entry }); } catch { /* Supervisor telemetry never blocks findings. */ }
   };
   const readResearchScope = deps.readResearchScope ?? (async ({ cwd, ownerKey }) => {
     try {
@@ -68,7 +72,7 @@ export function createResearchServices(deps) {
     researchLoopRoot: deps.researchLoopRoot,
     getWorkflowContext: (scope, assignment) => {
       const peers = dispatch.startupPeers(scope, assignment);
-      try { return { peers, entries: blackboard.snapshot(scope, 3, Infinity, ['conclusion', 'finding']).entries }; }
+      try { return { peers, entries: blackboard.snapshot(scope, 5, Infinity, ['conclusion', 'finding'], { excludeSuperseded: true }).entries }; }
       catch { return { peers }; } // A shared-note read can be retried after the assignment starts.
     },
     spawn: async (cwd, options) => {
@@ -78,6 +82,7 @@ export function createResearchServices(deps) {
     },
     beforeSpawn: deps.beforeLaunch,
     spawnStrategy: deps.spawnStrategy,
+    ...(deps.availableMemory ? { availableMemory: deps.availableMemory } : {}),
     isCompleted: token => (dispatch?.isCompleted(token) ?? false) || (communication?.isCompleted(token) ?? false),
     isWaitingCoordinator,
     isRecoveringSession: session => dispatch?.isRecoveringSession(session) ?? false,
@@ -126,6 +131,9 @@ export function createResearchServices(deps) {
     clearTerminalReport: (token, reopenedById) => communication?.clearTerminalReport?.(token, reopenedById),
     hasOpenParentRequest: id => communication?.hasOpenParentRequest?.(id) ?? false,
     isSessionCompleted: token => communication?.isCompleted(token) ?? false,
+    isHibernatedSupervisor: id => supervisor?.isHibernatedSupervisor(id) === true,
+    onPlanDispatched: event => supervisor?.onPlanDispatched(event),
+    onTaskReceipt: event => supervisor?.onTaskReceipt(event),
     bindDeferredPeerMessages: input => communication.bindDeferredPeerMessages(input),
     expireDeferredPeerMessages: input => communication.expireDeferredPeerMessages(input),
     notifyParent: deps.notifyParent,
@@ -172,6 +180,8 @@ export function createResearchServices(deps) {
     blackboard,
     harvestFinding,
     isAssignmentCompleted: token => dispatch.isCompleted(token),
+    isHibernatedSupervisor: id => supervisor?.isHibernatedSupervisor(id) === true,
+    wakeSupervisor: (id, reason) => supervisor?.wakeSupervisor(id, reason),
     childrenPending: id => dispatch.isWaitingCoordinator(id),
     notifyParent: deps.notifyParent,
     principalForSession,
@@ -188,6 +198,8 @@ export function createResearchServices(deps) {
     listCommunications: scope => communication.listForScope(scope),
     readResearchScope,
     researchState: scope => ({ routerState: router.snapshot(scope), blackboard: blackboard.snapshot(scope, 50) }),
+    supervisionSnapshot: (scope, tenureId) => supervisor?.snapshotForScope(scope, tenureId) ?? null,
+    onTenureChanged: change => supervisor?.onTenureChanged(change),
     manageQueue: input => dispatch.manageQueue(input),
     suspendSessions: (ids, reason, tenureId) => dispatch.suspendSessions(ids, reason, tenureId),
     isSessionCompleted: token => dispatch.isCompleted(token) || communication.isCompleted(token),
@@ -197,9 +209,36 @@ export function createResearchServices(deps) {
     sendMainTask: deps.notifyParent,
   });
 
+  supervisor = createResearchSupervisorService({
+    store: createResearchSupervisorStore(path.join(deps.privateDir, 'supervision')),
+    autoProvision: deps.autoProvisionSupervisor === true,
+    getSession: deps.getSession,
+    listSessions: deps.listSessions,
+    history: deps.history,
+    authorize: sessions.authorize,
+    createSession: sessions.create,
+    resumeSession: deps.resumeSession,
+    isSessionProcessGone: deps.isSessionProcessGone,
+    notifyParent: deps.notifyParent,
+    terminateSession: deps.terminateSession,
+    sendShutdownHint: deps.sendShutdownHint,
+    markManualClose: deps.markManualClose,
+    hasPendingUiRequest: deps.hasPendingUiRequest,
+    hasPendingPromptRequests: deps.hasPendingPromptRequests,
+    hasSubscriber: deps.hasSubscriber,
+    hasOpenRequests: id => communication.hasOpenRequests?.(id) === true,
+    hasActivePlans: (mainId, tenureId) => dispatch.isWaitingCoordinator(mainId, tenureId),
+    listActiveTenures: () => collaboration.listActiveTenures(),
+    principalForSession,
+    ...(deps.supervisorIdleHibernateMs !== undefined ? { idleHibernateMs: deps.supervisorIdleHibernateMs } : {}),
+    ...(deps.supervisorExternalWaitHibernateMs !== undefined ? { externalWaitHibernateMs: deps.supervisorExternalWaitHibernateMs } : {}),
+    ...(deps.supervisorPeriodicCheckMs !== undefined ? { periodicCheckMs: deps.supervisorPeriodicCheckMs } : {}),
+  });
+
   const unsubscribeReceipts = deps.subscribeReceiptAcks?.((sessionId, promptId) => {
     void dispatch.acknowledgeReceipt(sessionId, promptId).catch(() => {});
     void communication.acknowledgeReceipt(sessionId, promptId).catch(() => {});
+    try { supervisor.acknowledgeReceipt(sessionId, promptId); } catch { /* ignore */ }
   });
   let disposed = false;
   return {
@@ -207,6 +246,7 @@ export function createResearchServices(deps) {
     communication,
     collaboration,
     sessions,
+    supervisor,
     router: {
       async handle({ body, principal, expiresAt }) {
         if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => !['sessionId', 'decision'].includes(key))
@@ -220,13 +260,14 @@ export function createResearchServices(deps) {
         return { status: 'ok', decisionId };
       },
     },
-    tick: () => Promise.all([dispatch.tick(), communication.tick()]),
+    tick: () => Promise.all([dispatch.tick(), communication.tick(), supervisor.tick()]),
     dispose() {
       if (disposed) return;
       disposed = true;
       unsubscribeReceipts?.();
       dispatch.dispose();
       communication.dispose();
+      supervisor.dispose();
     },
   };
 }

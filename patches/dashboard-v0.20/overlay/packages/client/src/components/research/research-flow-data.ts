@@ -4,15 +4,17 @@ import { routerChannelLabel, routerRouteLabel, type ResearchRouterDecision } fro
 import { cleanTaskHeadline, readableLabel, researchQueueWaitReasons, researchRoleLabel, resolveAgentLabel } from "./research-agent-labels.js";
 import { planTaskStatusMeta, summarizePlan, tenurePlans } from "./research-plan-topology.js";
 import type { ResearchExecution } from "./research-projection.js";
-import type { CollaborationPlan, CollaborationPlanTask, CollaborationSnapshot, CollaborationTenure } from "./use-research-collaboration.js";
+import type { CollaborationPlan, CollaborationPlanTask, CollaborationSnapshot, CollaborationTenure, SupervisionSnapshot, SupervisionStatus } from "./use-research-collaboration.js";
 import { researchStatusLabel } from "./ResearchAgentDetail.js";
 
 export interface FlowNode {
   id: string;
-  kind: "main" | "router" | "multi" | "sub";
+  kind: "main" | "router" | "multi" | "sub" | "supervisor";
   title: string;
   role: string;
   status: string;
+  statusKey?: string;
+  statusLabel?: string;
   tone: ReturnType<typeof planTaskStatusMeta>["tone"] | "idle";
   summary: string;
   detail?: string;
@@ -20,6 +22,7 @@ export interface FlowNode {
   requestedModel?: string | null;
   channel?: string;
   routerDecision?: ResearchRouterDecision;
+  supervision?: SupervisionSnapshot | null;
   tier?: ResearchModelTier;
   sessionId?: string;
   planId?: string;
@@ -117,8 +120,39 @@ export function waveSteps(tasks: readonly CollaborationPlanTask[]): Collaboratio
   return steps;
 }
 
-export function flowStatus(status: string, error?: string) {
+const SUPERVISION_STATUS_TONES: Record<SupervisionStatus, FlowNode["tone"]> = {
+  provisioning: "queued",
+  monitoring: "in_progress",
+  standby: "idle",
+  hibernated: "idle",
+  waiting_external: "queued",
+  escalated: "blocked",
+  stalled: "failed",
+  retired: "completed",
+  disabled: "idle",
+};
+
+export function isSupervisorRole(role?: string | null): boolean {
+  return researchRoleLabel(role) === "主线监督";
+}
+
+export function isSupervisionStatus(status?: string | null): status is SupervisionStatus {
+  return Boolean(status && Object.hasOwn(SUPERVISION_STATUS_TONES, status));
+}
+
+export function supervisionFlowStatus(status: SupervisionStatus) {
+  const label = researchStatusLabel(status);
+  return {
+    status: label,
+    statusKey: status,
+    statusLabel: label,
+    tone: SUPERVISION_STATUS_TONES[status],
+  };
+}
+
+export function flowStatus(status: string, error?: string): Pick<FlowNode, "status" | "tone" | "statusKey" | "statusLabel"> {
   if (status === "stale") return { status: "观测已过期", tone: "idle" as const };
+  if (isSupervisionStatus(status)) return supervisionFlowStatus(status);
   const meta = planTaskStatusMeta(status === "released" ? "ended" : status, error);
   const known = researchStatusLabel(status);
   return {
@@ -157,6 +191,45 @@ export function memberFlowNode(sessionId: string, tenure: CollaborationTenure, t
     ...status, summary: execution?.summary || execution?.error || status.status, detail: member?.task,
     model: execution?.observedModel || member?.model, requestedModel: member?.requestedModel || execution?.requestedModel,
     tier: member?.modelTier ?? execution?.modelTier, evidence: execution?.evidence,
+  };
+}
+
+export function supervisorFlowNode(
+  sessionId: string,
+  tenure: CollaborationTenure | undefined,
+  titles: Readonly<Record<string, string>>,
+  execution?: ResearchExecution,
+  supervision?: SupervisionSnapshot | null,
+): FlowNode {
+  const member = tenure?.snapshots[sessionId];
+  const role = researchRoleLabel(member?.role ?? execution?.role) || "主线监督";
+  const explicitTitle = readableLabel(titles[sessionId]);
+  const title = explicitTitle ? shortTopicHeadline(explicitTitle) : "主线监督";
+  const status = supervision
+    ? supervisionFlowStatus(supervision.status)
+    : flowStatus(member?.status ?? execution?.status ?? (tenure?.status === "historical" ? "retired" : "standby"));
+  const summary = supervision?.diagnosis?.summary?.trim()
+    || (supervision?.status === "stalled" ? supervision.fusedReason?.trim() : undefined)
+    || (supervision?.status === "waiting_external" ? supervision.externalWaitReason?.trim() : undefined)
+    || supervision?.fusedReason?.trim()
+    || execution?.summary
+    || execution?.error
+    || status.status;
+  return {
+    id: `supervisor:${sessionId}`,
+    kind: "supervisor",
+    role,
+    title,
+    sessionId,
+    tenureId: tenure?.id,
+    ...status,
+    supervision: supervision ?? null,
+    summary,
+    detail: member?.task || "跨 Plan 持续巡检当前主线进展，识别停滞与外部等待并在必要时介入协同。",
+    model: execution?.observedModel || member?.model,
+    requestedModel: member?.requestedModel || execution?.requestedModel,
+    tier: member?.modelTier ?? execution?.modelTier,
+    evidence: [...(supervision?.diagnosis?.evidence ?? []), ...(execution?.evidence ?? [])],
   };
 }
 

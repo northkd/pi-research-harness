@@ -16,7 +16,7 @@ const MODELS = ['OC-deepseek-v4.1-flash[1m]', 'sqface-deepseek-flash-1017[1m]', 
 const CHANNELS = ['oc', 'sqface', 'official'];
 const qualified = model => 'cliproxy/' + model;
 const proxyEnv = { CLIPROXY_BASE_URL: 'http://proxy.invalid/v1/', CLIPROXY_API_KEY: 'synthetic-proxy-token' };
-const localAuth = () => ({ baseUrl: 'http://127.0.0.1:4131', token: 'test-dash-token' });
+const localAuth = () => ({ baseUrl: 'http://127.0.0.1:4131', token: 'synthetic-dashboard-token' });
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
 const restrictions = (override = {}) => ({
   noDelegate: false, readOnly: false, exportLimited: false, scope: 'none',
@@ -110,8 +110,8 @@ test('router uses the exact three configured channels before deterministic fail-
   assert.deepEqual(policy, {
     schema: 'pi-research-router-policy.v1', models: MODELS.map(qualified),
     channels: Object.fromEntries(MODELS.map((model, i) => [qualified(model), CHANNELS[i]])),
-    primaryTimeoutMs: 15_000, fallbackTimeoutMs: 20_000, circuitBreakerMs: 60_000,
-    maxTokens: null, thinking: { type: 'enabled' }, reasoningEffort: 'max', maxAgentTurns: 4, temperature: 0,
+    primaryTimeoutMs: null, fallbackTimeoutMs: null, circuitBreakerMs: 60_000,
+    maxTokens: null, thinking: { type: 'enabled' }, reasoningEffort: 'max', maxAgentTurns: null, temperature: 0,
     failOpen: true, smoothAutoApprove: true,
   });
   const requests = [];
@@ -265,15 +265,14 @@ test('the router inspects the workspace, replays reasoning, and corrects a final
   assert.deepEqual(decision.attempts.map(attempt => attempt.ok), [true, true, true, true]);
   const [first, second, third, final] = requests.map(request => request.body);
   const inspections = ['list_workspace', 'read_file_excerpt', 'inspect_research_state', 'submit_routing_decision'];
-  for (const body of [first, second, third]) assert.deepEqual(toolNames(body), inspections);
-  assert.deepEqual(toolNames(final), ['submit_routing_decision']);
+  for (const body of [first, second, third, final]) assert.deepEqual(toolNames(body), inspections);
   for (const body of [first, second, third, final]) {
     assert.deepEqual(body.thinking, { type: 'enabled' });
     assert.equal(body.reasoning_effort, 'max');
     assert.ok(!Object.hasOwn(body, 'max_tokens'));
     assert.ok(!Object.hasOwn(body, 'response_format'));
   }
-  assert.deepEqual(final.tools[0].function.parameters.required, Object.keys(classification()));
+  assert.deepEqual(final.tools.at(-1).function.parameters.required, Object.keys(classification()));
   for (const { body } of requests) {
     assert.ok(!Object.hasOwn(body, 'response_format'));
     assert.ok(!Object.hasOwn(body, 'max_tokens'));
@@ -695,11 +694,11 @@ test('router resolves Pi registry values without exposing credentials in decisio
     observed.push([url.href, init.headers.authorization]);
     return completion(classification({ route: 'direct', topology: 'none' }));
   };
-  const env = { WAVE1A_PROXY_TEST_TOKEN: 'test-reg-token' };
+  const env = { WAVE1A_PROXY_TEST_TOKEN: 'synthetic-registry-token' };
   const decision = await router(fetchImpl, { env, modelsPath })('核对一个数字');
   await router(fetchImpl, { env: { ...env, ...proxyEnv }, modelsPath })('核对一个数字');
   assert.deepEqual(observed, [
-    ['http://registry.invalid/v1/chat/completions', 'Bearer test-reg-token'],
+    ['http://registry.invalid/v1/chat/completions', 'Bearer synthetic-registry-token'],
     ['http://proxy.invalid/v1/chat/completions', 'Bearer synthetic-proxy-token'],
   ]);
   assert.ok(!JSON.stringify(decision).includes(env.WAVE1A_PROXY_TEST_TOKEN));
@@ -861,7 +860,8 @@ test('wake turns skip the model and cannot reuse the preceding Plan-First bypass
   await f.start('检查一个值');
   const genuine = getLatestRouterDecision(f.sessionId);
   for (const [prompt, type] of [
-    ['Subagent updates above.', 'user'], ['Background task completed: scout', 'user'],
+    ['Subagent updates above.', 'user'], ['Inspect subagent updates above. Answer pending supervisor requests within your authority.', 'user'],
+    ['Background task completed: scout', 'user'],
     ['[research_dispatch receipt abc] Plan completed', 'user'], ['[research_communication peer abc] Question', 'user'],
     ['A receipt in a custom Pi message', 'custom'], ['<background-task-notification>', 'user'],
     ['You are a research collaborator in a fresh Pi session joined to the confirmed research workbench. Task: inspect', 'user'],
@@ -932,7 +932,7 @@ test('telemetry posts authenticated loopback data and silently handles older/off
     assert.equal(url.href, 'http://127.0.0.1:4131/api/res-workflow/router-decision');
     assert.equal(init.method, 'POST');
     assert.equal(init.redirect, 'error');
-    assert.equal(init.headers['x-pi-local-token'], 'test-dash-token');
+    assert.equal(init.headers['x-pi-local-token'], 'synthetic-dashboard-token');
     assert.deepEqual(JSON.parse(init.body), { sessionId: 'caller', decision });
   }
 });
@@ -971,14 +971,21 @@ test('communication forwards blackboard and cross-plan actions under the verifie
   });
   assert.ok(tool.parameters.properties.action.enum.includes('blackboard'));
   assert.ok(tool.parameters.properties.action.enum.includes('publish_finding'));
+  assert.equal(tool.parameters.properties.disputes.type, 'string');
+  assert.equal(tool.parameters.properties.supersedes.type, 'string');
   assert.deepEqual(tool.parameters.properties.intent.enum, ['handoff', 'challenge', 'verify', 'correction', 'conclusion', 'question', 'progress']);
   assert.deepEqual(tool.parameters.properties.category.enum, ['conclusion', 'finding', 'dead-end', 'artifact', 'open-question']);
   assert.match(tool.promptGuidelines.join('\n'), /all-peers.*verified workflow/);
+  assert.match(tool.promptGuidelines.join('\n'), /supersedes=/);
   assert.doesNotMatch(tool.promptGuidelines.join('\n'), /8 direct|4 rounds/);
   const actions = [
     { action: 'blackboard', limit: 5 },
     { action: 'publish_finding', requestId: 'finding-1', title: 'Verified result', category: 'conclusion',
       summary: 'The artifact supports the claim.', evidence: ['results/checked.json'], tags: ['baseline'] },
+    { action: 'publish_finding', requestId: 'finding-2', title: 'Challenge prior fit', category: 'open-question',
+      summary: 'Needs denser mesh.', disputes: 'finding-old' },
+    { action: 'publish_finding', requestId: 'finding-3', title: 'Corrected fit', category: 'conclusion',
+      summary: 'Dense mesh converges.', supersedes: 'finding-old' },
     { action: 'send', requestId: 'broadcast-1', to: 'all-peers', kind: 'decision', intent: 'conclusion',
       summary: 'The conclusion is available on the blackboard.' },
     { action: 'send', requestId: 'review-1', to: 'peer-on-other-plan', kind: 'request', intent: 'verify', crossPlan: true,
@@ -989,4 +996,77 @@ test('communication forwards blackboard and cross-plan actions under the verifie
   const spoof = await tool.execute('call', { action: 'blackboard', sessionId: 'another-agent' }, undefined, undefined, ctx);
   assert.equal(spoof.details.error, 'research-communication-unknown-field');
   assert.equal(sent.length, actions.length);
+});
+
+test('per-turn research_dispatch routing enforces Plan-First even after completed historical plans', async t => {
+  const f = dispatchFixture(t, { classify: text => text.includes('直接回答')
+    ? classification({ route: 'direct', topology: 'none' })
+    : classification({ route: 'research_dispatch', topology: 'staged_handoff' }) });
+  f.snapshot.decisionRequired = false;
+  f.snapshot.childrenPending = false;
+  f.snapshot.plans = [{ id: 'completed-prior', status: 'completed', tasks: [{ id: 'done', status: 'completed' }] }];
+
+  await f.start('两份内容按照国自然的标准各写一份基金申请书');
+  assert.equal((await f.execute({ action: 'status' })).details.decisionRequired, true);
+  for (let i = 0; i < 3; i++) assert.equal(await f.gate('read', { path: `doc-${i}.md` }), undefined);
+  const blockedRead = await f.gate('read', { path: 'doc-3.md' });
+  assert.equal(blockedRead.block, true);
+  assert.match(blockedRead.reason, /routed to research_dispatch/);
+  assert.match(blockedRead.reason, /research_dispatch delegate|submit an already decomposed plan/);
+  assert.equal((await f.gate('write', { path: '基金申请材料/01.md' })).block, true);
+
+  assert.equal((await f.execute(plan('nsfc-round-2'))).details.status, 'ok');
+  assert.equal((await f.execute({ action: 'status' })).details.decisionRequired, false);
+  assert.equal(await f.gate('write', { path: '基金申请材料/01.md' }), undefined);
+
+  // A subsequent research_dispatch turn re-arms the per-turn gate and can be satisfied by atomic.
+  await f.start('再规划一轮新实验方案');
+  assert.equal((await f.gate('write', { path: 'plan.md' })).block, true);
+  assert.equal((await f.execute({ action: 'atomic', reason: 'Confirmed indivisible after inspection' })).details.status, 'ok');
+  assert.equal(await f.gate('write', { path: 'plan.md' }), undefined);
+
+  // Direct turns, wake turns, and turns with active pending children are not blocked.
+  await f.start('直接回答一个概念问题');
+  assert.equal((await f.execute({ action: 'status' })).details.decisionRequired, false);
+  assert.equal(await f.gate('write', { path: 'notes.md' }), undefined);
+
+  await f.start('[research_dispatch receipt abc] Plan completed', 'extension', 'user');
+  assert.equal(await f.gate('write', { path: 'final.md' }), undefined);
+
+  f.snapshot.childrenPending = true;
+  await f.start('再拆分一批实验任务');
+  assert.equal((await f.execute({ action: 'status' })).details.decisionRequired, false);
+  assert.equal(await f.gate('write', { path: 'summary.md' }), undefined);
+});
+
+test('default policy removes maxAgentTurns and response wait timeout caps while preserving abort cancellation', async t => {
+  const cwd = workspace(t);
+  writeFileSync(join(cwd, 'notes.txt'), 'line1\n');
+  let turns = 0;
+  const decide = router(async (_url, init) => {
+    turns++;
+    const body = JSON.parse(init.body);
+    if (turns <= 5) return reply({ tool_calls: [toolCall('list_workspace', {}, `call-${turns}`)] }, body.model);
+    await delay(40);
+    return reply({ tool_calls: [toolCall('submit_routing_decision', classification({ reason: '六轮深度核对后派发。' }))] }, body.model);
+  });
+  const decision = await decide('多轮检查工作区后再拆分科研任务', { cwd });
+  assert.equal(turns, 6);
+  assert.equal(decision.providerChannel, 'oc');
+  assert.equal(decision.reason, '六轮深度核对后派发。');
+  assert.equal(decision.attempts.length, 6);
+  assert.ok(decision.attempts.every(attempt => attempt.ok));
+
+  // Without a wait timeout, an explicit turnSignal still aborts immediately.
+  const controller = new AbortController();
+  let seenSignal;
+  const waiting = router(async (_url, init) => {
+    seenSignal = init.signal;
+    return new Promise(() => {});
+  })('等待取消', { turnSignal: controller.signal });
+  await delay(20);
+  assert.equal(seenSignal.aborted, false);
+  controller.abort();
+  assert.equal(await waiting, undefined);
+  assert.equal(seenSignal.aborted, true);
 });

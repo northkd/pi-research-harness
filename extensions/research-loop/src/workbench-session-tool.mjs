@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { requireWorkbenchRecordContext } from './workbench-context.mjs';
+import { readResearchAccessModeContext } from './access-mode.mjs';
 import { mergeDelegationEventRestrictions } from './delegation-policy.mjs';
 import { researchHostPaths } from './research-host-paths.mjs';
 
@@ -30,6 +31,7 @@ export const RESEARCH_DISPATCH_TASK_SCHEMA = {
     task: { type: 'string', minLength: 1, maxLength: 4000 },
     stage: { type: 'string', enum: RESEARCH_SESSION_STAGES },
     dependsOn: { type: 'array', maxItems: 12, items: { type: 'string', minLength: 1, maxLength: 128 } },
+    commHint: { type: 'string', minLength: 1, maxLength: 240, description: 'Optional non-sensitive peer coordination hint (shared interfaces, cross-check partners, or handoff notes) visible in peer rosters.' },
   },
 };
 const ROLE = /^[a-z][a-z0-9-]{1,39}$/;
@@ -165,7 +167,7 @@ export function buildResearchSessionPrompt(provenance, taskContext) {
     'research_dispatch status shows the peers roster for your plan. Address an in_progress peer by sessionId or unambiguous taskId. Use crossPlan:true for a peer on another plan in the same verified workflow.',
     'For a queued peer, send only progress or decision to its taskId as an asynchronous memo; delivery waits for its scheduled startup without waking it or changing queue order. Requests to queued peers are refused. Ended peers are off-limits; escalate unresolved questions to parent.',
     'Broadcast progress or decisions with to="peers" for your plan or to="all-peers" for the verified workflow. Reply to the exact request messageId. Escalate unresolved peerSettled requests to parent. Keep communication within existing assignments and permissions.',
-    'Read shared findings with research_communication action="blackboard". Use action="publish_finding" to share important conclusions, findings, dead ends, artifacts and open questions with evidence references.',
+    'Read shared findings with research_communication action="blackboard". Treat blackboard entries as indexed summaries and verify cited evidence[] files first. Use action="publish_finding" to share findings; pass disputes="<entry-id>" to challenge a questionable entry or supersedes="<entry-id>" to replace an outdated entry with a verified conclusion.',
     'Own subsequent decomposition of this approved branch. Schedule your own bounded children with research_dispatch plan; ordinary in-scope decomposition needs no repeated lead/user approval. Send cross-branch decisions and additional permission needs to the parent.',
     dispatcherAssigned
       ? 'Declared structured tasks are automatically scheduled. Coordinate their receipts. Submit a plan for separable work. Use atomic with a concrete reason when Plan-First requires a decision for an indivisible task. Leaf roles cannot delegate.'
@@ -255,6 +257,7 @@ export function createResearchSessionTool(pi, options = {}) {
       }
       const target = new URL(ENDPOINT_PATH, auth.baseUrl);
       if (!loopback(target.hostname)) return blocked('research-session-destination-not-loopback');
+      const fullAccess = (options.readResearchAccessModeContext ?? readResearchAccessModeContext)(ctx)?.profile?.mode === 'full-access';
       const body = {
         parentSessionId: sessionId,
         role: params.role,
@@ -262,7 +265,7 @@ export function createResearchSessionTool(pi, options = {}) {
         stage: params.stage,
         requestId: params.requestId ?? requestId(),
         ...(params.tasks === undefined ? {} : { tasks: params.tasks }),
-        ...((params.readOnly === true || context.researchSession?.readOnly === true || restrictions.get(sessionId)?.readOnly === true) ? { readOnly: true } : {}),
+        ...((params.readOnly === true || (!fullAccess && context.researchSession?.readOnly === true) || restrictions.get(sessionId)?.readOnly === true) ? { readOnly: true } : {}),
       };
       submittedRequestId = body.requestId;
       const timeout = AbortSignal.timeout(timeoutMs);

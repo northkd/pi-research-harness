@@ -100,6 +100,57 @@ export interface CollaborationCommunicationItem extends Partial<Omit<ResearchCom
   replyTo?: string | null;
   createdAt: string;
 }
+export type SupervisionStatus =
+  | "provisioning"
+  | "monitoring"
+  | "standby"
+  | "hibernated"
+  | "waiting_external"
+  | "escalated"
+  | "stalled"
+  | "retired"
+  | "disabled";
+
+export type SupervisionDiagnosisCategory =
+  | "ON_TRACK"
+  | "GOAL_COMPLETED"
+  | "SELF_STOPPED"
+  | "RESOURCE_EXTERNAL_WAIT"
+  | "RESOURCE_HARD_BLOCK"
+  | "CHARTER_DRIFT_BY_USER"
+  | "METHOD_DEADLOCK"
+  | "CAPABILITY_REPLAN"
+  | "MAIN_ASSERTED_COMPLETE"
+  | "LIP_SERVICE_STALL";
+
+export interface SupervisionDiagnosis {
+  category: SupervisionDiagnosisCategory | null;
+  summary: string;
+  evidence: string[];
+  updatedAt: string;
+  nextAction?: string | null;
+  targetSessionIds?: string[];
+}
+
+export interface SupervisionSnapshot {
+  enabled: boolean;
+  tenureId: string | null;
+  mainSessionId: string | null;
+  supervisorSessionId: string | null;
+  status: SupervisionStatus;
+  activeGoalHermes: boolean;
+  lastEventAt: string | null;
+  lastCheckAt: string | null;
+  lastHibernatedAt: string | null;
+  nextExternalCheckAt: string | null;
+  externalWaitReason: string | null;
+  stallRounds: number;
+  fused: boolean;
+  fusedReason: string | null;
+  diagnosis: SupervisionDiagnosis | null;
+  historyCount: number;
+}
+
 export interface CollaborationSnapshot {
   schema: "pi-research-collaboration.v1"; cwd: string; adopted: boolean; revision: number;
   currentTenureId: string | null; currentMainSessionId: string | null;
@@ -109,6 +160,7 @@ export interface CollaborationSnapshot {
   communications?: CollaborationCommunicationItem[];
   routerState?: ResearchRouterState | null;
   blackboard?: ResearchBlackboardSnapshot | null;
+  supervision?: SupervisionSnapshot | null;
 }
 type Change = { action: "select-main"; sessionId: string }
   | { action: "detach"; sessionId: string; tenureId: string }
@@ -147,6 +199,7 @@ function snapshotOf(value: unknown): CollaborationSnapshot {
     communications: row.communications ?? [],
     routerState: row.routerState ?? null,
     blackboard: row.blackboard ?? null,
+    supervision: row.supervision ?? null,
   };
 }
 
@@ -188,6 +241,7 @@ export function useResearchCollaboration(cwd: string, visible: boolean, connecti
   const watchScope = useMemo(() => {
     const ids = new Set(snapshot?.tenures.flatMap(tenure => tenure.sessionIds));
     if (snapshot?.currentMainSessionId) ids.add(snapshot.currentMainSessionId);
+    if (snapshot?.supervision?.supervisorSessionId) ids.add(snapshot.supervision.supervisorSessionId);
     for (const plan of snapshot?.plans ?? []) {
       ids.add(plan.parentSessionId);
       for (const task of plan.tasks ?? []) if (task.sessionId) ids.add(task.sessionId);

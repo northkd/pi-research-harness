@@ -92,6 +92,8 @@ export function createResearchApi(options) {
     if (method === 'POST' && suffix === '/dispatch') return reply(await services.dispatch.handle({ body, ...operator }));
     if (method === 'POST' && suffix === '/communication') return reply(await services.communication.handle({ body, ...operator }));
     if (method === 'POST' && suffix === '/participants/spawn') return reply(await services.sessions.create({ body, ...operator }));
+    if (method === 'POST' && suffix === '/supervision/event') return reply(await services.supervisor.handleExtensionEvent({ body, ...operator }));
+    if (method === 'POST' && suffix === '/supervision/report-state') return reply(await services.supervisor.handleSupervisorReport({ body, ...operator }));
     if (method === 'POST' && suffix === '/collaboration/native') {
       only(body, ['sessionId', 'action', 'requestId', 'attemptId', 'role', 'model', 'task', 'leaseToken', 'phase', 'childSessionId'], 'research-native-request-invalid');
       const parent = get(body.sessionId);
@@ -109,6 +111,7 @@ export function createResearchApi(options) {
         return reply(await workbench.charterBinding(access, params.sessionId));
       }
       if (suffix === '/collaboration') return reply(await services.collaboration.snapshot(access));
+      if (suffix === '/supervision') return reply({ status: 'ok', supervision: services.supervisor.snapshotForScope(access) });
       if (suffix === '/history-candidates') return reply(await adoption.historyCandidates(access));
       if (suffix === '/models') return reply({ models: await adoption.models(access) });
       if (suffix === '/workbench-sync' && observation) return reply(await observation(access));

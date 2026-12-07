@@ -21,7 +21,7 @@ const UNIT_CHANNELS = ['multi_agent', 'subagent_fanout', 'subagent'];
 const TIERS = ['worker', 'commander', 'intelligence'];
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/()[\]+-]{0,167}$/;
-const WAKE = /^\s*(?:Subagent updates above\.|Background tasks? (?:completed|failed|stopped|paused|notification)\b|\[research_(?:dispatch|communication)[ \]]|You are a research collaborator in a fresh Pi session joined to the confirmed research workbench\.)|<background-task-notification>/i;
+const WAKE = /^\s*(?:(?:Inspect )?Subagent updates above\.|Background tasks? (?:completed|failed|stopped|paused|notification)\b|\[research_(?:dispatch|communication)[ \]]|You are a research collaborator in a fresh Pi session joined to the confirmed research workbench\.)|<background-task-notification>/i;
 const TIMED_OUT = Symbol('router-timeout');
 const MAX_ATTEMPTS = 8;
 const MAX_REPLY_BYTES = 1024 * 1024;
@@ -380,7 +380,8 @@ async function withWatchdog(ms, run, turnSignal) {
   const controller = new AbortController();
   const signal = turnSignal ? AbortSignal.any([turnSignal, controller.signal]) : controller.signal;
   signal.throwIfAborted();
-  const timer = setTimeout(() => controller.abort(TIMED_OUT), ms);
+  const hasTimeout = typeof ms === 'number' && Number.isFinite(ms) && ms > 0;
+  const timer = hasTimeout ? setTimeout(() => controller.abort(TIMED_OUT), ms) : undefined;
   let onAbort;
   const cancelled = new Promise((_, reject) => {
     onAbort = () => reject(signal.reason);
@@ -388,12 +389,12 @@ async function withWatchdog(ms, run, turnSignal) {
   });
   const work = Promise.resolve().then(() => {
     signal.throwIfAborted();
-    return run(signal, () => timer.refresh());
+    return run(signal, () => timer?.refresh());
   });
   try {
     return await Promise.race([cancelled, work]);
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
     signal.removeEventListener('abort', onAbort);
   }
 }
@@ -514,7 +515,8 @@ function recordAttempt(attempts, attempt) {
 
 async function askModel({ fetchImpl, proxy, payload, model, channel, config, idleTimeoutMs, attempts, sessionKey, workspace, isCurrent, turnSignal }) {
   const messages = [...payload.messages];
-  const maxTurns = workspace ? (positiveInteger(config.maxAgentTurns) ? config.maxAgentTurns : POLICY.maxAgentTurns) : 1;
+  const configuredMaxTurns = config.maxAgentTurns === undefined ? POLICY.maxAgentTurns : config.maxAgentTurns;
+  const maxTurns = workspace ? (positiveInteger(configuredMaxTurns) ? configuredMaxTurns : Infinity) : 1;
   const headers = {
     'content-type': 'application/json',
     authorization: `Bearer ${proxy.apiKey}`,
@@ -533,7 +535,7 @@ async function askModel({ fetchImpl, proxy, payload, model, channel, config, idl
   try {
     for (let turn = 0; turn < maxTurns;) {
       if (!isCurrent()) return {};
-      const finalTurn = turn === maxTurns - 1;
+      const finalTurn = Number.isFinite(maxTurns) && turn === maxTurns - 1;
       const format = workspace ? { tools: finalTurn ? [DECISION_TOOL] : AGENT_TOOLS } : { response_format: { type: 'json_object' } };
       attempt = { model, channel, ok: false, status: null, latencyMs: 0 };
       started = performance.now();
@@ -671,16 +673,30 @@ export function createDispatchRouter(options = {}) {
     const restrictions = detectRouterRuleRestrictions(prompt);
     const requestedModel = typeof config.models[0] === 'string' && MODEL_ID.test(config.models[0]) ? config.models[0] : null;
     const makeDecision = (classification, channel, observedModel, fallbackUsed) => {
-      const globalBlock = classification.restrictions.scope === 'session_wide'
-        && (classification.restrictions.noDelegate || classification.restrictions.exportLimited);
+      const modelRestrictions = classification.restrictions;
+      const groundedRestrictions = channel === 'fallback-rule'
+        ? modelRestrictions
+        : {
+          ...modelRestrictions,
+          noDelegate: modelRestrictions.noDelegate === true && restrictions.noDelegate === true,
+          readOnly: modelRestrictions.readOnly === true && restrictions.readOnly === true,
+          exportLimited: modelRestrictions.exportLimited === true && restrictions.exportLimited === true,
+          scope: modelRestrictions.scope === 'session_wide' && restrictions.scope === 'session_wide'
+            ? 'session_wide'
+            : modelRestrictions.scope === 'target_only' || restrictions.scope === 'target_only'
+              ? 'target_only'
+              : 'none',
+        };
+      const globalBlock = groundedRestrictions.scope === 'session_wide'
+        && (groundedRestrictions.noDelegate || groundedRestrictions.exportLimited);
       const route = globalBlock ? 'direct' : classification.route;
       return {
-        ...classification, schema: SCHEMA, decisionId: randomUUID(), decidedAt: new Date(now()).toISOString(),
+        ...classification, restrictions: groundedRestrictions, schema: SCHEMA, decisionId: randomUUID(), decidedAt: new Date(now()).toISOString(),
         route, topology: route === 'direct' ? 'none' : classification.topology,
         reason: globalBlock ? '会话权限要求直接处理当前任务。' : classification.reason,
         suggestedUnits: route === 'direct' ? [] : classification.suggestedUnits,
         requirePlanGate: route !== 'direct',
-        autoApproveDispatch: route === 'research_dispatch' && !classification.restrictions.noDelegate
+        autoApproveDispatch: route === 'research_dispatch' && !groundedRestrictions.noDelegate
           && config.smoothAutoApprove === true && env.PI_RESEARCH_REQUIRE_DISPATCH_CONFIRM !== '1',
         encourageQueueing: true,
         routerModelRequested: requestedModel, routerModelObserved: observedModel, providerChannel: channel,

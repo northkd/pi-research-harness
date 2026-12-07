@@ -36,6 +36,12 @@ interface ProvenanceLike {
   parentSessionId?: string;
   spawnToken?: string;
   role?: string;
+  dispatchId?: string;
+  taskId?: string;
+}
+
+function isPersistentSupervisor(p: ProvenanceLike | undefined): boolean {
+  return !!p && p.role === "research-mainline-supervisor" && p.dispatchId === undefined && p.taskId === undefined;
 }
 
 function provenanceOf(session: DashboardSession | undefined): ProvenanceLike | undefined {
@@ -53,6 +59,7 @@ export interface ResearchChildAutoRetireDeps {
   isSessionCompleted(spawnToken: string): boolean;
   completedAt?(spawnToken: string): number | null;
   isCurrentMainSession(sessionId: string): boolean;
+  isActivePersistentSupervisor?(sessionId: string): boolean;
   hasActiveChildren(sessionId: string): boolean;
   hasOpenRequests(sessionId: string): boolean;
   hasReactivatedReservation?(spawnToken: string): boolean;
@@ -129,6 +136,7 @@ export function createResearchChildAutoRetire(
     if (typeof p.spawnToken !== "string" || p.spawnToken.length === 0) return false;
 
     if (deps.isCurrentMainSession(session.id)) return false;
+    if (isPersistentSupervisor(p) && deps.isActivePersistentSupervisor?.(session.id) !== false) return false;
     if (!deps.isSessionCompleted(p.spawnToken)) return false;
     if (deps.hasReactivatedReservation?.(p.spawnToken)) return false;
 

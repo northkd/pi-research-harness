@@ -34,7 +34,7 @@ import type { ArchivedSessionSummary } from "@blackbelt-technology/pi-dashboard-
 import type { ResWorkflowConnection } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
 import type { Terminate } from "../spawn-process/session-terminator.js";
 import { createResearchChildAutoRetire } from "../res-workflow/research-child-auto-retire.js";
-import { createResearchServices, ResearchCollaborationError, ResearchSessionError } from "../../../../../research-host/services/index.mjs";
+import { createResearchServices, ResearchCollaborationError, ResearchSessionError, ResearchSupervisorError } from "../../../../../research-host/services/index.mjs";
 
 export interface ResearchSessionInitialPromptRegistry {
   enqueue(cwd: string, prompt: string, spawnToken?: string): boolean;
@@ -170,6 +170,8 @@ export interface ResearchSessionRouteDeps {
   /** Test/config overrides for auto-retirement timing windows. */
   autoRetireSettleGraceMs?: number;
   autoRetireShutdownGraceMs?: number;
+  /** Enable default-on tenure-persistent supervision auto-provisioning. */
+  autoProvisionSupervisor?: boolean;
 }
 
 function sameOwner(a: { iss: string; sub: string } | null | undefined, b: { iss: string; sub: string } | null | undefined): boolean {
@@ -258,6 +260,13 @@ export function registerResWorkflowResearchSessionRoutes(fastify: FastifyInstanc
     beforeLaunch: verifyLaunch,
     notifyParent: deps.notifyParent ?? (() => false),
     subscribeReceiptAcks: deps.subscribeReceiptAcks,
+    terminateSession: deps.terminateSession,
+    sendShutdownHint: deps.sendShutdownHint,
+    markManualClose: deps.markManualClose,
+    hasPendingUiRequest: deps.hasPendingUiRequest,
+    hasPendingPromptRequests: deps.hasPendingPromptRequests,
+    hasSubscriber: deps.hasSubscriber,
+    autoProvisionSupervisor: deps.autoProvisionSupervisor,
     principalForSession: (session: DashboardSession | undefined) => session?.principalOwner ?? LOCAL_OPERATOR,
     isLocalOperator: (principal: Parameters<typeof isLocalOperator>[0]) => isLocalOperator(principal),
   });
@@ -276,6 +285,7 @@ export function registerResWorkflowResearchSessionRoutes(fastify: FastifyInstanc
           return Math.max(d, c);
         },
         isCurrentMainSession: (id) => services.collaboration.isCurrentMainSession?.(id) === true,
+        isActivePersistentSupervisor: (id) => services.supervisor.isActivePersistentSupervisor(id),
         hasActiveChildren: (id) =>
           services.dispatch.isWaitingCoordinator(id)
           || services.collaboration.hasActiveChildren?.(id) === true,
@@ -313,7 +323,7 @@ export function registerResWorkflowResearchSessionRoutes(fastify: FastifyInstanc
   async function handle(reply: FastifyReply, fallback: string, run: () => Promise<unknown>) {
     try { return await run(); }
     catch (error) {
-      const failure = error instanceof ResWorkflowError || error instanceof ResearchSessionError || error instanceof ResearchCollaborationError;
+      const failure = error instanceof ResWorkflowError || error instanceof ResearchSessionError || error instanceof ResearchCollaborationError || error instanceof ResearchSupervisorError;
       const code = failure ? error.code : fallback;
       reply.code(failure ? error.statusCode : 503);
       return { success: false, error: code, code };
@@ -366,6 +376,28 @@ export function registerResWorkflowResearchSessionRoutes(fastify: FastifyInstanc
     }));
   fastify.post("/api/res-workflow/participants/spawn", guarded, (request, reply) => handle(reply, "research-session-unavailable",
     () => services.sessions.create({ body: request.body, ...actor(request) })));
+
+  fastify.get("/api/res-workflow/supervision", guarded, (request, reply) => handle(reply, "research-supervisor-unavailable", async () => {
+    const query = checked(request.query, ["cwd"]);
+    const access = await deps.accessFor(query.cwd as string, { ...actor(request), write: false });
+    return { status: "ok", supervision: services.supervisor.snapshotForScope(access) };
+  }));
+
+  fastify.post("/api/res-workflow/supervision/event", { ...guarded, bodyLimit: 64 * 1024 }, (request, reply) =>
+    handle(reply, "research-supervisor-unavailable", async () => {
+      if (!isGenuinelyLocal(request.ip, request.headers) || !hasLocalCredential(request.headers)) {
+        throw new ResearchSupervisorError(403, "research-supervisor-local-credential-required");
+      }
+      return services.supervisor.handleExtensionEvent({ body: request.body, ...actor(request) });
+    }));
+
+  fastify.post("/api/res-workflow/supervision/report-state", { ...guarded, bodyLimit: 64 * 1024 }, (request, reply) =>
+    handle(reply, "research-supervisor-unavailable", async () => {
+      if (!isGenuinelyLocal(request.ip, request.headers) || !hasLocalCredential(request.headers)) {
+        throw new ResearchSupervisorError(403, "research-supervisor-local-credential-required");
+      }
+      return services.supervisor.handleSupervisorReport({ body: request.body, ...actor(request) });
+    }));
 
   return services.collaboration;
 }

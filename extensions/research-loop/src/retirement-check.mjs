@@ -23,8 +23,14 @@ const finite = value => typeof value === 'number' && Number.isFinite(value);
 const validId = value => typeof value === 'string' && ID.test(value);
 const result = reasons => ({ ready: reasons.size === 0, reasons: [...reasons] });
 
+function isPersistentSupervisorChild(child) {
+  return !!child && child.role === 'research-mainline-supervisor'
+    && !child.dispatchId && !child.taskId && child.dispatcherManaged !== true;
+}
+
 function scopeFor(ctx, binding) {
   const sessionId = ctx?.sessionManager?.getSessionId?.(), child = binding?.researchSession;
+  if (isPersistentSupervisorChild(child)) return null;
   if (!validId(sessionId) || binding?.sessionId !== sessionId || child?.origin !== 'research_session'
       || !validId(child.parentSessionId) || child.parentSessionId === sessionId
       || typeof binding.charterHash !== 'string' || !HASH.test(binding.charterHash)
@@ -116,6 +122,10 @@ function validChild(row, scope, now) {
 export async function checkResearchRetirement(ctx, { settled, binding, report, probe, now = Date.now } = {}) {
   const reasons = new Set();
   if (settled !== true) reasons.add('agent-not-settled');
+  if (isPersistentSupervisorChild(binding?.researchSession)) {
+    reasons.add('persistent-supervisor-tenure-scoped');
+    return result(reasons);
+  }
   let scope;
   try { scope = scopeFor(ctx, binding); } catch { /* no authority inferred */ }
   if (!scope) { reasons.add('not-formal-research-child'); return result(reasons); }

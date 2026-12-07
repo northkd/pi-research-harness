@@ -11,7 +11,7 @@ const mode = process.argv[2] || 'offline';
 assert.ok(modes.includes(mode), 'Usage: run-checks.mjs offline|host|sdk');
 // Synthetic ref is never authenticated or launched. All model executors in these gates are mocks.
 const env = { ...process.env, PI_RESEARCH_SUPERVISOR_MODEL: 'fixture/reviewer:max', PI_OFFLINE: '1', PI_TELEMETRY: '0' };
-const hostOnly = new Set(['adapter.test.mjs', 'integration.test.mjs']);
+const hostOnly = new Set(['adapter.test.mjs', 'integration.test.mjs', 'action-diff-and-bridge.test.mjs']);
 const tests = fs.readdirSync(path.join(root, 'test')).filter(f => f.endsWith('.test.mjs'));
 function run(args) {
   const result = spawnSync(process.execPath, args, { cwd: root, env, stdio: 'inherit' });

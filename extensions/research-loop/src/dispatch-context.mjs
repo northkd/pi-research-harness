@@ -107,6 +107,7 @@ export function projectDispatchContext(snapshot, params = {}) {
     childrenPending: !!snapshot.childrenPending, declaredTasks: snapshot.declaredTasks ?? 0,
     counts: countsOf(allTasks), planCount: plans.length, plans: [], omittedPlans: 0,
     peers: [], omittedPeers: list(snapshot.peers).length + (Number.isSafeInteger(snapshot.omittedPeers) && snapshot.omittedPeers > 0 ? snapshot.omittedPeers : 0),
+    crossPlanPeers: [], omittedCrossPlanPeers: list(snapshot.crossPlanPeers).length + (Number.isSafeInteger(snapshot.omittedCrossPlanPeers) && snapshot.omittedCrossPlanPeers > 0 ? snapshot.omittedCrossPlanPeers : 0),
     hint: 'Execution details remain in child sessions and evidence files. Do not poll or repeat delegated work. For evidence use status with view:detail, planId/taskId and nextOffset; use taskId:self for the original assignment.'
   };
   if (Number.isSafeInteger(snapshot.planHistory?.total) && Number.isSafeInteger(snapshot.planHistory?.shown)) {
@@ -157,15 +158,35 @@ export function projectDispatchContext(snapshot, params = {}) {
   // Assignment and plan receipts take priority over the optional peer roster.
   for (const peer of list(snapshot.peers).slice(0, 32)) {
     const state = ['in_progress', 'queued', 'ended'].includes(peer?.state) ? peer.state : 'ended';
+    const dependsOn = Array.isArray(peer?.dependsOn) ? peer.dependsOn.filter(id => typeof id === 'string' && id.trim()).slice(0, 12).map(identifier) : [];
+    const commHint = typeof peer?.commHint === 'string' && peer.commHint.trim() ? clip(peer.commHint.trim(), 240).text : '';
     const row = {
       taskId: identifier(peer?.taskId), role: identifier(peer?.role), stage: identifier(peer?.stage),
       state, rawStatus: identifier(peer?.rawStatus), waitingReason: peer?.waitingReason ? identifier(peer.waitingReason) : null,
       registration: identifier(peer?.registration), sessionId: SESSION_ID.test(peer?.sessionId ?? '') ? peer.sessionId : null,
       communicatable: { message: state === 'in_progress' ? true : state === 'queued' ? 'deferred' : false, request: state === 'in_progress' },
+      ...(dependsOn.length ? { dependsOn } : {}),
+      ...(commHint ? { commHint } : {}),
     };
     projection.peers.push(row);
     projection.omittedPeers--;
     if (bytes(projection) > DISPATCH_CONTEXT_BYTES) { projection.peers.pop(); projection.omittedPeers++; }
+  }
+  for (const peer of list(snapshot.crossPlanPeers).slice(0, 32)) {
+    const state = ['in_progress', 'queued', 'ended'].includes(peer?.state) ? peer.state : 'ended';
+    const commHint = typeof peer?.commHint === 'string' && peer.commHint.trim() ? clip(peer.commHint.trim(), 240).text : '';
+    const row = {
+      planId: peer?.planId ? identifier(peer.planId) : null,
+      taskId: peer?.taskId ? identifier(peer.taskId) : null,
+      role: identifier(peer?.role), stage: identifier(peer?.stage),
+      state, rawStatus: identifier(peer?.rawStatus), waitingReason: peer?.waitingReason ? identifier(peer.waitingReason) : null,
+      registration: identifier(peer?.registration), sessionId: SESSION_ID.test(peer?.sessionId ?? '') ? peer.sessionId : null,
+      communicatable: { message: state === 'in_progress' ? true : state === 'queued' ? 'deferred' : false, request: state === 'in_progress' },
+      ...(commHint ? { commHint } : {}),
+    };
+    projection.crossPlanPeers.push(row);
+    projection.omittedCrossPlanPeers--;
+    if (bytes(projection) > DISPATCH_CONTEXT_BYTES) { projection.crossPlanPeers.pop(); projection.omittedCrossPlanPeers++; }
   }
   // Malformed upstream metadata is still unable to blow up the model result.
   if (bytes(projection) > DISPATCH_CONTEXT_BYTES) {

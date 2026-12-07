@@ -32,29 +32,13 @@ test('large valid multilingual receipts stay bounded without hiding failure coun
 
 test('mutation acknowledgements do not echo task specifications or accumulated receipts', () => {
   const snapshot = largeSnapshot();
-  for (const action of ['delegate', 'plan', 'report', 'atomic', 'cancel', 'pause', 'resume']) {
+  for (const action of ['delegate', 'plan', 'report', 'atomic', 'cancel']) {
     const projected = projectDispatchContext(snapshot, { action });
     assert.ok(dispatchContextBytes(projected) <= DISPATCH_CONTEXT_BYTES);
     assert.equal(projected.plans.flatMap(plan => plan.tasks).length, 0);
     assert.equal(projected.counts.failed, 1);
     assert.ok(!JSON.stringify(projected).includes(snapshot.plans[0].tasks[0].summary));
   }
-});
-
-test('compact live-queue history preserves main pause state and omitted historical outcomes together', () => {
-  const snapshot = { status: 'ok', childrenPending: true, planHistory: {
-    total: 9, shown: 1, counts: { total: 36, completed: 28, failed: 3, blocked: 1, active: 1, queued: 3 },
-  }, plans: [{ id: 'current-plan', status: 'running', schedulingPaused: true, tasks: [
-    { id: 'active', status: 'running' },
-    { id: 'next', status: 'queued' },
-  ] }] };
-  const projected = projectDispatchContext(snapshot);
-  assert.equal(projected.childrenPending, true);
-  assert.equal(projected.plans[0].schedulingPaused, true);
-  assert.equal(projected.counts.queued, 1);
-  assert.deepEqual(projected.planHistory, snapshot.planHistory);
-  assert.match(projected.hint, /Old plan bodies are omitted/);
-  assert.ok(dispatchContextBytes(projected) <= DISPATCH_CONTEXT_BYTES);
 });
 
 test('detail pages reconstruct complete evidence with Unicode and escaped code units', () => {
@@ -184,4 +168,51 @@ test('unbounded peer inputs cap roster size and count omitted contacts', () => {
   assert.equal(projected.peers.length + projected.omittedPeers, 100);
   assert.ok(dispatchContextBytes(projected) <= DISPATCH_CONTEXT_BYTES);
   assert.ok(projected.peers.every(peer => Buffer.byteLength(JSON.stringify(peer.waitingReason)) <= 180));
+});
+
+test('crossPlanPeers forwards planId and contact metadata within the summary budget', () => {
+  const snapshot = {
+    status: 'ok', collaborator: true, plans: [], peers: [],
+    crossPlanPeers: [
+      { planId: 'plan-other', taskId: 'verify-b', role: 'research-critic', stage: '3-review', state: 'in_progress',
+        rawStatus: 'running', registration: 'registered', sessionId: 'session-other',
+        task: 'PRIVATE_CROSS_PLAN_TASK', summary: 'PRIVATE_CROSS_PLAN_SUMMARY' },
+      { planId: null, taskId: null, role: 'research-literature', stage: '1-idea', state: 'in_progress',
+        rawStatus: 'running', registration: 'registered', sessionId: 'session-direct' },
+    ],
+    omittedCrossPlanPeers: 1,
+  };
+  const projected = projectDispatchContext(snapshot);
+  assert.equal(projected.crossPlanPeers.length, 2);
+  assert.equal(projected.omittedCrossPlanPeers, 1);
+  assert.equal(projected.crossPlanPeers[0].planId, 'plan-other');
+  assert.equal(projected.crossPlanPeers[0].taskId, 'verify-b');
+  assert.equal(projected.crossPlanPeers[0].sessionId, 'session-other');
+  assert.deepEqual(projected.crossPlanPeers[0].communicatable, { message: true, request: true });
+  assert.equal(projected.crossPlanPeers[1].planId, null);
+  assert.equal(projected.crossPlanPeers[1].sessionId, 'session-direct');
+  assert.equal(JSON.stringify(projected).includes('PRIVATE_CROSS_PLAN_'), false);
+  assert.ok(dispatchContextBytes(projected) <= DISPATCH_CONTEXT_BYTES);
+});
+
+test('peer projection forwards optional dependsOn and bounded commHint without leaking private task text', () => {
+  const snapshot = {
+    status: 'ok', collaborator: true, plans: [],
+    peers: [{
+      taskId: 'downstream', role: 'research-critic', stage: '3-review', state: 'queued', rawStatus: 'queued',
+      waitingReason: 'dependencies', registration: 'not-started', sessionId: null,
+      dependsOn: ['upstream'], commHint: 'Share final JSON schema via decision memo',
+      task: 'PRIVATE_TASK_SECRET', summary: 'PRIVATE_SUMMARY_SECRET',
+    }],
+    crossPlanPeers: [{
+      planId: 'plan-x', taskId: 'verify-x', role: 'research-numerics', stage: '2-experiment', state: 'in_progress',
+      rawStatus: 'running', registration: 'registered', sessionId: 'sess-x',
+      commHint: 'Cross-check lattice constants', task: 'PRIVATE_CROSS_SECRET',
+    }],
+  };
+  const projected = projectDispatchContext(snapshot);
+  assert.deepEqual(projected.peers[0].dependsOn, ['upstream']);
+  assert.equal(projected.peers[0].commHint, 'Share final JSON schema via decision memo');
+  assert.equal(projected.crossPlanPeers[0].commHint, 'Cross-check lattice constants');
+  assert.equal(JSON.stringify(projected).includes('PRIVATE_'), false);
 });

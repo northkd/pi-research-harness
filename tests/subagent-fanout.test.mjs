@@ -8,6 +8,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setImmediate as flush } from 'node:timers/promises';
 import { registerSubagentFanout } from '../extensions/research-loop/src/subagent-fanout.mjs';
+import { setLatestRouterDecision } from '../extensions/research-loop/src/dispatch-router-state.mjs';
 import { buildDelegationGuidance, buildSubagentRoutingAddendum, tierModelCandidates } from '../extensions/research-loop/src/delegation-policy.mjs';
 import { taskPermissionAllowsOperation } from '../extensions/research-loop/src/task-permissions.mjs';
 
@@ -406,4 +407,88 @@ test('batch guidance and permissions apply to the fanout-only tool loadout', () 
   }
   assert.equal(taskPermissionAllowsOperation({ status: 'active', capabilities: { delegation: false } },
     { toolName: 'subagent_fanout', input: { role: 'worker' } }), true);
+});
+
+test('substantive markdown and latex research documents trigger auto-reviewer while boilerplate docs skip review', async () => {
+  const f = fixture();
+  for (const name of ['README.md', 'CHANGELOG.md', 'AGENTS.md', 'LICENSE.md', '.pi/notes.md']) {
+    f.result('write', { path: name });
+  }
+  await f.settle();
+  assert.equal(f.requests.length, 0);
+
+  f.result('write', { path: '基金申请材料/01_电池材料逆向设计.md' });
+  await f.settle();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].params.agent, 'reviewer');
+  assert.match(f.requests[0].params.task, /基金申请材料\/01_电池材料逆向设计\.md/);
+
+  f.events.emit('subagent:async-complete', { runId: 'run-0' });
+  f.result('write', { path: 'paper/main.tex' });
+  await f.settle();
+  assert.equal(f.requests.length, 2);
+  assert.match(f.requests[1].params.task, /paper\/main\.tex/);
+});
+
+test('web_search and fetch_content count toward the exploration brake and recommend researcher fanout', () => {
+  const f = fixture();
+  assert.equal(f.call('web_search', { query: 'Na-ion solid electrolyte' }), undefined);
+  assert.equal(f.call('web_search', { query: '  Na-ion   solid electrolyte ' }), undefined); // duplicate normalized
+  assert.equal(f.call('web_search', { queries: ['NASICON conductivity', 'halide electrolyte'] }), undefined);
+  assert.equal(f.call('fetch_content', { url: 'https://example.org/paper-1' }), undefined);
+  assert.equal(f.call('fetch_content', { urls: ['https://example.org/paper-2', 'https://example.org/paper-3'] }), undefined);
+  const blocked = f.call('web_search', { query: 'crystal diffusion generative model' });
+  assert.equal(blocked.block, true);
+  assert.match(blocked.reason, /subagent_fanout\(\{ role: "researcher"/);
+
+  const g = fixture({ serialExploreThreshold: 1 });
+  g.start({ systemPromptOptions: { selectedTools: ['fetch_content', 'subagent'] } });
+  const legacy = g.call('fetch_content', { url: 'https://example.org/paper-4' });
+  assert.equal(legacy.block, true);
+  assert.doesNotMatch(legacy.reason, /subagent_fanout/);
+  assert.match(legacy.reason, /"agent":"researcher"|agent: "researcher"/);
+});
+
+test('router subagent_fanout and subagent_parallel decisions enforce lowered exploration threshold and once-per-turn write brake', t => {
+  const f = fixture();
+  const sessionId = f.ctx.sessionManager.getSessionId();
+  t.after(() => setLatestRouterDecision(sessionId, undefined));
+
+  // subagent_fanout lowers exploration brake to 2 distinct targets and resets once delegated.
+  setLatestRouterDecision(sessionId, { decisionId: 'd-fanout-1', route: 'subagent_fanout', requirePlanGate: true });
+  f.start({ systemPromptOptions: { selectedTools: ['web_search', 'write', 'subagent_fanout', 'subagent'] } });
+  assert.equal(f.call('web_search', { query: 'topic A' }), undefined);
+  const second = f.call('web_search', { query: 'topic B' });
+  assert.equal(second.block, true);
+  assert.match(second.reason, /routed to subagent_fanout/);
+  assert.match(second.reason, /subagent_fanout\(\{ role: "researcher"/);
+  f.call('subagent_fanout', { role: 'researcher', tasks: ['topic A', 'topic B'] });
+  assert.equal(f.call('write', { path: 'reports/synthesis.md' }), undefined);
+
+  // Direct write before delegation triggers once-per-turn worker fanout brake, without deadlocking retry.
+  setLatestRouterDecision(sessionId, { decisionId: 'd-fanout-2', route: 'subagent_fanout', requirePlanGate: true });
+  f.start({ systemPromptOptions: { selectedTools: ['write', 'subagent_fanout', 'subagent'] } });
+  const writeBlocked = f.call('write', { path: '基金申请材料/01.md' });
+  assert.equal(writeBlocked.block, true);
+  assert.match(writeBlocked.reason, /routed to subagent_fanout/);
+  assert.match(writeBlocked.reason, /subagent_fanout\(\{ role: "worker"/);
+  assert.equal(f.call('write', { path: '基金申请材料/01.md' }), undefined);
+
+  // subagent_parallel recommends mixed-role parallel workflow when subagent is available.
+  setLatestRouterDecision(sessionId, { decisionId: 'd-parallel-1', route: 'subagent_parallel', requirePlanGate: true });
+  f.start({ systemPromptOptions: { selectedTools: ['read', 'subagent_fanout', 'subagent'] } });
+  assert.equal(f.call('read', { path: 'a.py' }), undefined);
+  const parallelBlocked = f.call('read', { path: 'b.py' });
+  assert.equal(parallelBlocked.block, true);
+  assert.match(parallelBlocked.reason, /routed to subagent_parallel/);
+  assert.match(parallelBlocked.reason, /workflow: "parallel"/);
+  assert.match(parallelBlocked.reason, /agent: "reviewer"/);
+
+  // direct route does not lower threshold or block writes.
+  setLatestRouterDecision(sessionId, { decisionId: 'd-direct', route: 'direct', requirePlanGate: false });
+  f.start({ systemPromptOptions: { selectedTools: ['read', 'write', 'subagent_fanout'] } });
+  f.call('subagent_fanout', {});
+  assert.equal(f.call('write', { path: 'direct.md' }), undefined);
+  assert.equal(f.call('read', { path: 'one.md' }), undefined);
+  assert.equal(f.call('read', { path: 'two.md' }), undefined);
 });

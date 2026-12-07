@@ -1,11 +1,18 @@
 /** Native bounded DAG execution and the collaborator plan-first runtime gate. */
 import { inspectWorkbenchRecordContext, requireWorkbenchRecordContext } from './workbench-context.mjs';
+import { readResearchAccessModeContext } from './access-mode.mjs';
 import { readBoundedJson, readDashboardLocalAuth, RESEARCH_DISPATCH_TASK_SCHEMA, RESEARCH_SESSION_STAGES } from './workbench-session-tool.mjs';
 import { mergeDelegationEventRestrictions } from './delegation-policy.mjs';
 import { getActiveRouterDecision } from './dispatch-router-state.mjs';
 import { projectDispatchContext } from './dispatch-context.mjs';
 
-const SAFE_READS = new Set(['read', 'grep', 'find', 'ls', 'web_search', 'fetch_content']);
+const SAFE_READS = new Set([
+  'read', 'grep', 'find', 'ls', 'web_search', 'fetch_content', 'get_search_content',
+  'feynman_science_database_search', 'tool_search', 'project_report', 'module_report',
+  'symbol_search', 'read_symbol', 'read_enclosing', 'document_search', 'source_check',
+  'memory_read', 'memory_search', 'list_roles', 'hf_dataset_info', 'ctx_search',
+  'lens_diagnostics', 'bg_status', 'bg_logs', 'effective_config', 'todo_write',
+]);
 const COORDINATION = new Set(['ask_user', 'ask_user_question', 'research_communication']);
 const SUBAGENT_TOOLS = new Set(['subagent', 'subagent_fanout', 'subagent_supervisor', 'subagents_enable', 'Agent', 'SubagentWorkflow']);
 const LOOP_COORDINATION = new Set(['status', 'log', 'report']);
@@ -18,9 +25,18 @@ const result = (value, error = false) => ({ content: [{ type: 'text', text: JSON
 const blocked = code => result({ status: 'blocked', tool: 'research_dispatch', error: code }, true);
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const APPROVAL_ENTRY = 'research-dispatch-scope-approval';
+const TURN_DISPATCH_ACTIONS = new Set(['plan', 'delegate', 'atomic', 'reopen', 'resume']);
 const routerDecisionFor = ctx => getActiveRouterDecision(ctx?.sessionManager?.getSessionId?.());
 const skipsPlanGate = (ctx, snapshot) => snapshot?.status === 'ok' && snapshot.declaredTasks === 0
   && routerDecisionFor(ctx)?.requirePlanGate === false;
+function needsTurnDispatchDecision(ctx, local, joined, snapshot) {
+  if (snapshot?.status !== 'ok' || snapshot.childrenPending || snapshot.assignment) return false;
+  if (joined?.researchSession || local?.restrictions?.blocked) return false;
+  const decision = routerDecisionFor(ctx);
+  if (!decision || decision.route !== 'research_dispatch' || decision.requirePlanGate !== true) return false;
+  if (local?.turnDispatched && (!decision.decisionId || local.turnDispatchedDecisionId === decision.decisionId)) return false;
+  return true;
+}
 const approvalScope = (ctx, joined) => JSON.stringify([
   ctx?.cwd ?? joined.cwd ?? null, joined.ownerKey ?? null, joined.sessionId, joined.adoptionId, joined.charterHash,
 ]);
@@ -52,7 +68,9 @@ function formatDispatchConfirmationPreview(body, charterHash) {
         prerequisites = dependencies.map(id => numbers.has(id) ? `第${numbers.get(id)}项` : id).join('、');
       }
       lines.push('', `${index + 1}. [${task?.id ?? '未填写'}] ${task?.role ?? '未填写'} · ${task?.stage ?? '未填写'}`,
-        `   前置依赖：${prerequisites || '无'}`, `   ${previewText(task?.task, 144)}`);
+        `   前置依赖：${prerequisites || '无'}`,
+        ...(task?.commHint ? [`   协作提示：${previewText(task.commHint, 120)}`] : []),
+        `   ${previewText(task?.task, 144)}`);
     }
   }
   lines.push('', '确认后，同一目标和权限范围内的后续批次、滚动补位和分支拆分会自动执行，不再弹窗。新增范围、外发或远程操作仍需单独确认。拒绝后可提出修改意见，再确认新的分工。');
@@ -192,6 +210,9 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
   const readContext = options.readContext ?? (ctx => requireWorkbenchRecordContext(ctx, options.contextOptions, 'research-dispatch-session-not-joined'));
   const requiresManualConfirm = () => options.requireManualConfirm === true
     || (options.env ?? process.env).PI_RESEARCH_REQUIRE_DISPATCH_CONFIRM === '1';
+  const hasFullAccess = ctx => (options.readResearchAccessModeContext ?? readResearchAccessModeContext)(ctx)?.profile?.mode === 'full-access';
+  const effectiveReadOnly = (ctx, local, joined) => local?.restrictions?.readOnly === true
+    || (!hasFullAccess(ctx) && joined?.researchSession?.readOnly === true);
   const states = new Map();
   const pendingApprovals = new Map();
   function state(ctx) {
@@ -199,7 +220,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
     if (!id) return null;
     if (!states.has(id)) {
       if (states.size >= 128) states.delete(states.keys().next().value);
-      states.set(id, { reads: 0, restrictions: undefined });
+      states.set(id, { reads: 0, restrictions: undefined, turnDispatched: false, turnDispatchedDecisionId: undefined });
     }
     return states.get(id);
   }
@@ -243,7 +264,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
     promptGuidelines: [
       'Batch-First: for two or more independent files, directories, logs, scripts or review angles, use subagent_fanout for one same-role batch. It selects the tier model and bounds concurrency by available memory. Native subagent({ workflow: "parallel", args: { tasks } }) also supports parallel work. Substantive code edits trigger a background read-only reviewer at settlement.',
       'The lead is the user-facing research owner. Submit the initial decomposition directly through plan. The tool prompts once for the frozen goal when manual confirmation is configured.',
-      'Queue fine-grained scientific tasks and let the host schedule them as capacity frees up. A coordinator is optional.',
+      'Queue fine-grained scientific tasks and let the host schedule them as capacity frees up. A coordinator is optional. When sibling tasks share interfaces/schemas/assumptions, cross-review each other, or hand off contracts to queued downstream tasks, include a concise non-sensitive commHint on those tasks so peers coordinate directly via research_communication.',
       'Branch owners choose subsequent decomposition and roles within their inherited task and permissions; do not send each ordinary child launch back to the user or lead for approval.',
       'The initial decomposition names branch responsibilities and outputs. Leave later in-scope decomposition to each branch; reserve no-nesting instructions for genuinely indivisible leaves instead of applying them to every branch.',
       'For a collaborator with several separable jobs, call plan before bulk implementation. Use stable planId for retries.',
@@ -267,7 +288,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
         concurrency: { type: 'integer', minimum: 1, maximum: process.env.PI_RESEARCH_HOST_DIR ? 64 : 4, description: 'Requested concurrency (default 2). Managed host scheduling and capacity limits govern admission.' },
         reason: { type: 'string', minLength: 1, maxLength: 1000, description: 'For atomic: why the assignment is indivisible. For cancel: why to stop scheduling the named plan. For reopen: follow-up instruction or reason to resume the non-active task in its original session.' },
         status: { type: 'string', enum: ['completed', 'failed', 'blocked'] },
-        summary: { type: 'string', minLength: 1, maxLength: 4000 },
+        summary: { type: 'string', minLength: 1, maxLength: 16000 },
         evidence: { type: 'array', maxItems: 16, items: { type: 'string', minLength: 1, maxLength: 1024 }, description: 'Relative files containing the evidence; no absolute paths or parent traversal.' },
         view: { type: 'string', enum: ['summary', 'detail'], description: 'Default summary is at most 8 KiB; explicit detail is paged at most 16 KiB per reply.' },
         taskId: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$', description: 'Target task ID for status detail (or self), or the non-active task ID to reopen within planId.' },
@@ -311,7 +332,7 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
             }
           }
           if (local.restrictions?.blocked) return blocked('research-dispatch-user-restricted');
-          if (local.restrictions?.readOnly || joined.researchSession?.readOnly === true) body.readOnly = true;
+          if (effectiveReadOnly(ctx, local, joined)) body.readOnly = true;
         }
         if (params.action === 'report') {
           const joined = await readContext(ctx);
@@ -322,16 +343,28 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
           }, true);
         }
         const snapshot = await request(ctx, body, signal, expectedScope), local = state(ctx);
-        if (local) { local.joinedOnce = true; local.managed = snapshot.collaborator || snapshot.plans?.length > 0; if (params.action === 'report') local.reportReminders = 0; }
+        if (local) {
+          local.joinedOnce = true;
+          local.managed = snapshot.collaborator || snapshot.plans?.length > 0;
+          if (params.action === 'report') local.reportReminders = 0;
+          if (snapshot.status === 'ok' && TURN_DISPATCH_ACTIONS.has(params.action)) {
+            local.turnDispatched = true;
+            local.turnDispatchedDecisionId = routerDecisionFor(ctx)?.decisionId;
+          }
+        }
         const projection = projectDispatchContext(snapshot, params);
-        if (params.action === 'status' && params.view !== 'detail' && skipsPlanGate(ctx, snapshot)) projection.decisionRequired = false;
-        if (params.action === 'status' && params.view !== 'detail' && !local?.restrictions?.readOnly
-            && isDirectResearchWorker(await readContext(ctx), snapshot, ctx?.sessionManager?.getSessionId?.())) {
-          projection.executionMode = 'direct-worker';
-          projection.reportMode = 'parent-handoff';
-          projection.dispatcherDecisionRequired = projection.decisionRequired;
-          projection.decisionRequired = false;
-          projection.hint = DIRECT_HANDOFF_HINT + ' Execute only the original bounded task. Identity, read-only, resource and publication controls still apply.';
+        if (params.action === 'status' && params.view !== 'detail') {
+          const statusJoined = await readContext(ctx);
+          if (skipsPlanGate(ctx, snapshot)) projection.decisionRequired = false;
+          else if (needsTurnDispatchDecision(ctx, local, statusJoined, snapshot)) projection.decisionRequired = true;
+          if (!local?.restrictions?.readOnly
+              && isDirectResearchWorker(statusJoined, snapshot, ctx?.sessionManager?.getSessionId?.())) {
+            projection.executionMode = 'direct-worker';
+            projection.reportMode = 'parent-handoff';
+            projection.dispatcherDecisionRequired = projection.decisionRequired;
+            projection.decisionRequired = false;
+            projection.hint = DIRECT_HANDOFF_HINT + ' Execute only the original bounded task. Identity, read-only, resource and publication controls still apply.';
+          }
         }
         if (params.action === 'status' && params.view !== 'detail' && local) {
           const signature = JSON.stringify(projection);
@@ -362,6 +395,8 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
     const previouslyBlocked = local.restrictions?.blocked === true;
     local.reads = 0;
     local.lastSummary = undefined;
+    local.turnDispatched = false;
+    local.turnDispatchedDecisionId = undefined;
     local.restrictions = mergeDelegationEventRestrictions(local.restrictions, event, false, ctx);
     if (routerDecisionFor(ctx)) return syncSchedulingRestrictions(ctx, local, previouslyBlocked);
   });
@@ -396,11 +431,12 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
     if (local.restrictions?.blocked && event.toolName === 'research_session') {
       return { block: true, reason: 'The user explicitly restricted delegation or external export. Work within that restriction.' };
     }
-    if (local.restrictions?.readOnly || joined.researchSession?.readOnly === true) {
+    if (effectiveReadOnly(ctx, local, joined)) {
       const readOnlyCoordination = COORDINATION.has(event.toolName) || event.toolName === 'research_session'
-        || (event.toolName === 'research_loop' && ['status', 'report'].includes(event.input?.action));
+        || (event.toolName === 'research_loop' && ['status', 'report'].includes(event.input?.action))
+        || (event.toolName === 'mainline_supervision' && ['status', 'report_state'].includes(event.input?.action));
       if (!SAFE_READS.has(event.toolName) && !readOnlyCoordination) return { block: true,
-        reason: 'This assignment inherits a read-only constraint. Use read-only tools or linked research_session/research_dispatch children, which inherit the same constraint. Do not write project files, execute shell commands or use an unverified delegation path.' };
+        reason: 'This assignment inherits a read-only constraint. Use read-only tools, subagent/subagent_fanout (non-mutating roles), or linked research_session/research_dispatch children, which inherit the same constraint. Do not write project files or execute state-changing shell commands.' };
     }
     // Only true read tools get the planning window before verified status.
     if (SAFE_READS.has(event.toolName) && ++local.reads <= 3) return;
@@ -418,10 +454,14 @@ export function registerWorkbenchDispatchTool(pi, options = {}) {
     if (snapshot.childrenPending && event.toolName === 'research_loop' && event.input?.action === 'publish') {
       return { block: true, reason: 'Required child work remains pending. Collect its actual evidence before publication.' };
     }
+    const turnGate = needsTurnDispatchDecision(ctx, local, joined, snapshot);
+    const hostGate = (snapshot.declaredTasks > 0 && !snapshot.plans?.length) || snapshot.decisionRequired;
     if (!coordination && !isDirectResearchWorker(joined, snapshot, ctx?.sessionManager?.getSessionId?.())
         && !skipsPlanGate(ctx, snapshot)
-        && ((snapshot.declaredTasks > 0 && !snapshot.plans?.length) || snapshot.decisionRequired)) {
-      return { block: true, reason: 'Before bulk work, hand off the goal with research_dispatch delegate or submit an already decomposed plan. For one genuinely indivisible assignment, call atomic with a concrete reason. A supplied structured task list cannot be replaced by atomic execution.' };
+        && (hostGate || turnGate)) {
+      return { block: true, reason: !hostGate && turnGate
+        ? 'This turn was routed to research_dispatch. Before bulk work, hand off the goal with research_dispatch delegate, submit an already decomposed plan (or reopen an existing task), or call atomic with a concrete reason if genuinely indivisible.'
+        : 'Before bulk work, hand off the goal with research_dispatch delegate or submit an already decomposed plan. For one genuinely indivisible assignment, call atomic with a concrete reason. A supplied structured task list cannot be replaced by atomic execution.' };
     }
 
   });

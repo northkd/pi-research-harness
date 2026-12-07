@@ -217,9 +217,21 @@ function mergeClassifiedRestrictions(previous, current, allowResume) {
 
 export function mergeRouterRestrictions(previous, routerDecision, rawText, { allowResume = true } = {}) {
   if (!routerDecision?.restrictions) return mergeDelegationRestrictions(previous, rawText, { allowResume });
+  const rule = detectRouterRuleRestrictions(rawText);
+  const model = routerDecision.restrictions;
   const current = routerDecision.providerChannel === 'fallback-rule'
-    ? detectRouterRuleRestrictions(rawText)
-    : routerDecision.restrictions;
+    ? rule
+    : {
+      ...model,
+      noDelegate: model.noDelegate === true && rule.noDelegate === true,
+      readOnly: model.readOnly === true && rule.readOnly === true,
+      exportLimited: model.exportLimited === true && rule.exportLimited === true,
+      scope: model.scope === 'session_wide' && rule.scope === 'session_wide'
+        ? 'session_wide'
+        : model.scope === 'target_only' || rule.scope === 'target_only'
+          ? 'target_only'
+          : 'none',
+    };
   return mergeClassifiedRestrictions(previous, current, allowResume);
 }
 
@@ -372,8 +384,8 @@ export function buildRouterGuidance(decision) {
     `本轮推荐路径为 ${decision.route}，协作方式为 ${decision.topology}。请在已验证的任务范围和权限内执行。`,
     ...(decision.requirePlanGate === false ? ['没有已声明的子任务时，直接执行即可，无需填写 atomic。'] : []),
     '工程任务可用 scout 搜索、worker 执行、reviewer 或 evidence-auditor 复核。科研任务可用 research-literature 查证、research-theory 推导、research-numerics 验证、research-critic 审查。',
-    '系统鼓励把科研任务细分后提交到 Multi-Agent 队列，容量不足时可以安心排队。',
-    '同一已验证工作流内的 Agent 可跨计划自由通信。用 research_communication publish_finding 及时写入重要结论和中间发现，用 blackboard 查阅共享研究黑板。',
+    '系统鼓励把科研任务细分后提交到 Multi-Agent 队列，容量不足时可以安心排队。任务间存在共享接口、参数约定、交叉复核或向下游排队任务交接时，请在 tasks[] 中填写简洁的 commHint 指引同伴直接协作。',
+    '同一已验证工作流内的 Agent 可跨计划自由通信。用 research_communication publish_finding 及时写入重要结论和中间发现，用 blackboard 查阅共享研究黑板。若后续 Plan 质疑旧黑板条目（intent="challenge" / disputes），请优先核查原始 evidence[] 文件或派发独立复核，核实后用 publish_finding(..., supersedes="<旧条目ID>") 发布修订结论，避免旧结论继续流入后续 Plan，无需唤醒已退出旧工人。',
     ...(decision.restrictions?.scope === 'target_only' ? ['按用户原话保留对指定目标的限制。'] : []),
   ].join('\n');
 }

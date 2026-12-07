@@ -1,15 +1,32 @@
 import type { ResearchBlackboardEntry } from "@blackbelt-technology/pi-dashboard-shared/res-workflow.js";
+import { SessionCost, type BillingSummary } from "@blackbelt-technology/pi-dashboard-speed-plugin";
 import { useEscapeDismiss } from "@blackbelt-technology/pi-dashboard-client-utils/escape-stack";
 import { useFocusTrap } from "@blackbelt-technology/pi-dashboard-client-utils/useFocusTrap";
 import { useId, useRef } from "react";
 import { ResearchRouterDecisions, shortResearchModel, type DisplayCommItem } from "./ResearchCommunicationFeed.js";
-import { FlowEvidence } from "./ResearchFlowPanels.js";
+import { FlowEvidence, FlowTime } from "./ResearchFlowPanels.js";
+import { researchStatusLabel } from "./ResearchAgentDetail.js";
 import { isResearchEvidencePath, modelTierLabel, readableLabel } from "./research-agent-labels.js";
 import { blackboardForNode, type FlowNode } from "./research-flow-data.js";
 import { flowAgentLabel, type FlowAgent } from "./research-flow-graph.js";
 import type { Point } from "./research-flow-layout.js";
+import type { SupervisionDiagnosisCategory, SupervisionSnapshot } from "./use-research-collaboration.js";
 
-const typeLabels = { main: "Main", router: "Observer", multi: "Multi-Agent", sub: "Subagent" };
+const typeLabels: Record<FlowNode["kind"], string> = {
+  main: "Main", router: "Observer", multi: "Multi-Agent", sub: "Subagent", supervisor: "主线监督",
+};
+const supervisionDiagnosisLabels: Record<SupervisionDiagnosisCategory, string> = {
+  ON_TRACK: "主线正常推进 (ON_TRACK)",
+  GOAL_COMPLETED: "目标已达成 (GOAL_COMPLETED)",
+  SELF_STOPPED: "主线疑似自停 (SELF_STOPPED)",
+  RESOURCE_EXTERNAL_WAIT: "等待外部计算/资源 (RESOURCE_EXTERNAL_WAIT)",
+  RESOURCE_HARD_BLOCK: "资源硬阻塞 (RESOURCE_HARD_BLOCK)",
+  CHARTER_DRIFT_BY_USER: "用户调整研究方向 (CHARTER_DRIFT_BY_USER)",
+  METHOD_DEADLOCK: "方法僵局/反复失败 (METHOD_DEADLOCK)",
+  CAPABILITY_REPLAN: "需能力重规划 (CAPABILITY_REPLAN)",
+  MAIN_ASSERTED_COMPLETE: "主控声明已完成 (MAIN_ASSERTED_COMPLETE)",
+  LIP_SERVICE_STALL: "空转/未实质推进 (LIP_SERVICE_STALL)",
+};
 export const flowStatusKey = {
   in_progress: "running", queued: "pending", idle: "pending", completed: "done", blocked: "blocked", failed: "failed", cancelled: "cancelled",
 } as const;
@@ -28,17 +45,18 @@ function costLabel(cost?: number) {
 }
 
 function StatusBadge({ agent, language }: { agent: FlowNode; language: StatusLanguage }) {
-  const status = flowStatusKey[agent.tone];
-  return <span className="flow-status" data-status={status} title={agent.status}>{language === "en" ? status : flowStatusText[status][0]}</span>;
+  const status = agent.statusKey ?? flowStatusKey[agent.tone];
+  const label = agent.statusLabel ?? (language === "en" ? status : flowStatusText[flowStatusKey[agent.tone]][0]);
+  return <span className="flow-status" data-status={status} title={agent.status}>{label}</span>;
 }
 
 function TypeTag({ kind }: { kind: FlowNode["kind"] }) {
   return <span className="flow-type" data-kind={kind}>{typeLabels[kind]}</span>;
 }
 
-export function FlowAgentCard({ agent, point, cost, language, highlight, selected, childCount, childrenOpen,
+export function FlowAgentCard({ agent, point, cost, billing, language, highlight, selected, childCount, childrenOpen,
   subagentCount, subagentsOpen, peerCount, inspect, onOpenSession, onToggleChildren, onToggleSubagents, onOpenComms, onHover }: {
-  agent: FlowAgent; point: Point; cost?: number; language: StatusLanguage; highlight: FlowHighlight; selected: boolean;
+  agent: FlowAgent; point: Point; cost?: number; billing?: BillingSummary; language: StatusLanguage; highlight: FlowHighlight; selected: boolean;
   childCount: number; childrenOpen: boolean; subagentCount: number; subagentsOpen: boolean; peerCount: number;
   inspect: (id: string) => void; onOpenSession: OpenSession; onToggleChildren: (id: string) => void;
   onToggleSubagents: (id: string) => void; onOpenComms: (id: string) => void; onHover: (id: string | undefined) => void;
@@ -46,7 +64,8 @@ export function FlowAgentCard({ agent, point, cost, language, highlight, selecte
   const { id, kind, code, title, sessionId } = agent;
   const model = agent.model || agent.requestedModel;
   const fullTitle = flowAgentLabel(agent);
-  return <article className="flow-card" data-kind={kind} data-status={flowStatusKey[agent.tone]} data-flow-node={id}
+  const cardStatus = agent.statusKey ?? flowStatusKey[agent.tone];
+  return <article className="flow-card" data-kind={kind} data-status={cardStatus} data-flow-node={id}
     data-flow-main={kind === "main" || undefined} data-flow-router={kind === "router" || undefined}
     data-highlight={highlight} data-selected={selected || undefined} style={{ left: point.x, top: point.y }}
     onMouseEnter={() => onHover(id)} onMouseLeave={() => onHover(undefined)}
@@ -64,7 +83,7 @@ export function FlowAgentCard({ agent, point, cost, language, highlight, selecte
     </div>
     <div className="flow-card-line">
       <span className="flow-model flow-ellipsis" title={model ?? undefined}>{model ? shortResearchModel(model) : "—"}</span>
-      <span className="flow-cost">{costLabel(cost)}</span>
+      <span className="flow-cost">{billing ? <SessionCost billing={billing} /> : costLabel(cost)}</span>
     </div>
     <div className="flow-card-line">
       <TypeTag kind={kind} />
@@ -79,15 +98,41 @@ export function FlowAgentCard({ agent, point, cost, language, highlight, selecte
 
 function DetailChildren({ agents, inspect }: { agents: FlowAgent[]; inspect: (id: string) => void }) {
   return <ul className="flow-detail-children">{agents.map(agent => <li key={agent.id}>
-    <button type="button" className="flow-detail-link" data-status={flowStatusKey[agent.tone]} onClick={() => inspect(agent.id)}>
+    <button type="button" className="flow-detail-link" data-status={agent.statusKey ?? flowStatusKey[agent.tone]} onClick={() => inspect(agent.id)}>
       <span className="flow-dot" aria-hidden="true" />{flowAgentLabel(agent)}
     </button>
   </li>)}</ul>;
 }
 
-export function FlowDetail({ agent, cost, language, close, children, subagents, moreHistory, entries, related,
+function SupervisionDetailSection({ supervision, summary }: { supervision: SupervisionSnapshot; summary: string }) {
+  const { diagnosis } = supervision;
+  const categoryLabel = diagnosis?.category ? (supervisionDiagnosisLabels[diagnosis.category] ?? diagnosis.category) : null;
+  const showDiagnosisSummary = Boolean(diagnosis?.summary?.trim() && diagnosis.summary.trim() !== summary.trim());
+  return <section className="flow-detail-supervision">
+    <h3>主线监督诊断</h3>
+    <dl className="flow-metadata">
+      <dt>监督状态</dt><dd className="flow-metadata-prose">{researchStatusLabel(supervision.status)}</dd>
+      {categoryLabel && <><dt>诊断分类</dt><dd className="flow-metadata-prose">{categoryLabel}</dd></>}
+      {showDiagnosisSummary && <><dt>诊断摘要</dt><dd className="flow-metadata-prose">{diagnosis!.summary}</dd></>}
+      {diagnosis?.nextAction && <><dt>建议动作</dt><dd className="flow-metadata-prose">{diagnosis.nextAction}</dd></>}
+      <dt>连续停滞</dt><dd>{supervision.stallRounds} 轮</dd>
+      {(supervision.fused || supervision.fusedReason) && <>
+        <dt>熔断状态</dt>
+        <dd className="flow-metadata-prose">{supervision.fusedReason ? `已熔断 · ${supervision.fusedReason}` : "已熔断"}</dd>
+      </>}
+      {supervision.externalWaitReason && <><dt>外部等待</dt><dd className="flow-metadata-prose">{supervision.externalWaitReason}</dd></>}
+      {supervision.nextExternalCheckAt && <><dt>下次复检</dt><dd><FlowTime value={supervision.nextExternalCheckAt} full /></dd></>}
+      <dt>/goal 协同</dt><dd className="flow-metadata-prose">{supervision.activeGoalHermes ? "已启用（与 /goal 协同）" : "未启用"}</dd>
+      {supervision.lastCheckAt && <><dt>最近巡检</dt><dd><FlowTime value={supervision.lastCheckAt} full /></dd></>}
+      {supervision.lastHibernatedAt && <><dt>最近休眠</dt><dd><FlowTime value={supervision.lastHibernatedAt} full /></dd></>}
+      {supervision.historyCount > 0 && <><dt>巡检历史</dt><dd>{supervision.historyCount} 条</dd></>}
+    </dl>
+  </section>;
+}
+
+export function FlowDetail({ agent, cost, billing, language, close, children, subagents, moreHistory, entries, related,
   inspect, onOpenComms, onOpenFile, onOpenSession, onRemove }: {
-  agent: FlowAgent; cost?: number; language: StatusLanguage; close: () => void; children: FlowAgent[];
+  agent: FlowAgent; cost?: number; billing?: BillingSummary; language: StatusLanguage; close: () => void; children: FlowAgent[];
   subagents: FlowAgent[]; moreHistory: number; entries: readonly ResearchBlackboardEntry[]; related: DisplayCommItem[];
   inspect: (id: string) => void; onOpenComms: (id: string) => void; onOpenFile?: OpenFile; onOpenSession: OpenSession; onRemove?: () => void;
 }) {
@@ -118,6 +163,7 @@ export function FlowDetail({ agent, cost, language, close, children, subagents, 
           {conclusion && conclusion !== agent.summary && <p>{conclusion}</p>}
         </section>
         {files.length > 0 && <section><h3>证据文件</h3><FlowEvidence paths={files} onOpen={onOpenFile} /></section>}
+        {agent.supervision && <SupervisionDetailSection supervision={agent.supervision} summary={agent.summary} />}
         {agent.detail?.trim() && <section><h3>任务范围说明</h3><p>{agent.detail}</p></section>}
         {agent.routerDecision && <ResearchRouterDecisions decisions={[agent.routerDecision]} />}
         {children.length > 0 && <section><h3>下级协作者 · {children.length}</h3><DetailChildren agents={children} inspect={inspect} /></section>}
@@ -136,7 +182,16 @@ export function FlowDetail({ agent, cost, language, close, children, subagents, 
           <dt>运行模型</dt><dd>{model || "—"}</dd>
           {requestedModel && requestedModel !== model && <><dt>请求模型</dt><dd>{requestedModel}</dd></>}
           {agent.tier && <><dt>模型档位</dt><dd>{modelTierLabel[agent.tier]}</dd></>}
-          <dt>会话花费</dt><dd>{costLabel(cost)}</dd>
+          <dt>会话花费</dt>
+          <dd>
+            {billing ? <>
+              <SessionCost billing={billing} />
+              {typeof billing.subagentTotalCost === "number" && billing.subagentTotalCost > 0
+                && typeof billing.mainTotalCost === "number" && (
+                <span>（主 ¥{billing.mainTotalCost.toFixed(2)} · 子 ¥{billing.subagentTotalCost.toFixed(2)}）</span>
+              )}
+            </> : costLabel(cost)}
+          </dd>
           <dt>会话 ID</dt><dd>{sessionId ?? "—"}</dd>
           {planId && <><dt>计划记录</dt><dd>{planId}</dd></>}
           {taskId && <><dt>任务记录</dt><dd>{taskId}</dd></>}

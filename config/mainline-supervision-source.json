@@ -63,7 +63,7 @@
     },
     {
       "path": "scripts/run-checks.mjs",
-      "sha256": "53771ec728b395ed2d6c743ba41462f5af4f954b531cd0a60689c85f4d508b3d",
+      "sha256": "bf33b1b641d3cebf48f7a6621884fec8fba9e6cd3cfe14eed6e4c128846e664a",
       "localSourceSha256": null
     },
     {
@@ -88,12 +88,12 @@
     },
     {
       "path": "src/index.ts",
-      "sha256": "e278bf78b31012b0cd2b6732094e5f327beeef912f2119665723eb1ec102b914",
+      "sha256": "693f4edc8be65d03c968d4ceb8ab64a37f1140c7c2dd9832ed3e8ab0e2c4bf25",
       "localSourceSha256": "bd3eeca4581b901ea8f91cad8033e2ea0ed3ba71dabc9a7c7208378ac5d9eafc"
     },
     {
       "path": "src/policy.mjs",
-      "sha256": "0b5f4cefdc9c8890b3ae17a9c93f6b22a3f9365c5129d7ae7f680454a9a8fb4b",
+      "sha256": "5032008107a266bd75978bc0fc5fb016ad7671609470a31bff9abea1f186c150",
       "localSourceSha256": "0b5f4cefdc9c8890b3ae17a9c93f6b22a3f9365c5129d7ae7f680454a9a8fb4b"
     },
     {
@@ -155,6 +155,21 @@
       "path": "src/exact-input.mjs",
       "localSourceSha256": null,
       "sha256": "e1c0b686a689a2f52a77fc7bddc9c4d361215d46bac9126fa4ef5b517bc53cd3"
+    },
+    {
+      "path": "src/action-diff.mjs",
+      "localSourceSha256": null,
+      "sha256": "362581c5ac7c19be37ccf64b99500415925b3e2eea91c769a88e7113fc3b9c6e"
+    },
+    {
+      "path": "src/host-bridge.mjs",
+      "localSourceSha256": null,
+      "sha256": "65cf6bc31bad19cb4b8fc62136dd35dc1462c44933b0654ca72cf90974ede4ae"
+    },
+    {
+      "path": "test/action-diff-and-bridge.test.mjs",
+      "localSourceSha256": null,
+      "sha256": "9813bb262ac5e0083e47666f1d2bbfa52d3be41c3f455656105ae00fa3d047e9"
     }
   ]
 }

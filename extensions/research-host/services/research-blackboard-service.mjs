@@ -51,40 +51,104 @@ export function createResearchBlackboardService({ directory, historical = () => 
     entries.set(entry.id, entry);
     return structuredClone(entry);
   }
+  function findHistorical(scope, targetId) {
+    let best = null;
+    for (const candidate of historical(scope)) {
+      if (candidate?.id !== targetId) continue;
+      if (!best || candidate.updatedAt > best.updatedAt) best = candidate;
+    }
+    return best;
+  }
+  function preserveLifecycle(incoming, previous) {
+    if (!previous) return incoming;
+    const next = { ...incoming };
+    if (previous.status === 'superseded') next.status = 'superseded';
+    else if (previous.status === 'disputed' && next.status !== 'superseded') next.status = 'disputed';
+    else if (previous.status && !next.status) next.status = previous.status;
+    if (Array.isArray(previous.disputedBy) && previous.disputedBy.length) {
+      next.disputedBy = [...new Set([...previous.disputedBy, ...(Array.isArray(next.disputedBy) ? next.disputedBy : [])])];
+    }
+    if (previous.disputedAt && !next.disputedAt) next.disputedAt = previous.disputedAt;
+    if (previous.supersededBy && !next.supersededBy) next.supersededBy = previous.supersededBy;
+    if (previous.supersededAt && !next.supersededAt) next.supersededAt = previous.supersededAt;
+    return next;
+  }
   return {
     publish(scope, author, input) {
-      const { requestId, category, title, summary, evidence = [], tags = [] } = input;
+      const { requestId, category, title, summary, evidence = [], tags = [], disputes, supersedes } = input;
       if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(requestId) || typeof category !== 'string' || !Object.hasOwn(COUNT_KEY, category)
-          || !text(title, 160) || !text(summary, 4000) || !Array.isArray(tags) || tags.length > 12 || !tags.every(tag => text(tag, 64))
+          || !text(title, 160) || !text(summary, 16000) || !Array.isArray(tags) || tags.length > 12 || !tags.every(tag => text(tag, 64))
           || !Array.isArray(evidence) || evidence.length > 16 || !evidence.every(file => text(file, 1024)
-            && !path.isAbsolute(file) && !path.win32.isAbsolute(file) && !file.split(/[\\/]/).includes('..'))) {
+            && !path.isAbsolute(file) && !path.win32.isAbsolute(file) && !file.split(/[\\/]/).includes('..'))
+          || (disputes !== undefined && !text(disputes, 256))
+          || (supersedes !== undefined && !text(supersedes, 256))
+          || (disputes !== undefined && supersedes !== undefined)) {
         throw new ResearchSessionError(400, 'research-blackboard-finding-invalid');
       }
       const root = scopePath(scope), entries = entriesFor(root), id = 'finding-' + hash(JSON.stringify([author.sessionId, requestId]));
+      const disputesId = disputes?.trim(), supersedesId = supersedes?.trim();
+      if (disputesId === id || supersedesId === id) {
+        throw new ResearchSessionError(400, 'research-blackboard-finding-invalid');
+      }
+      const targetId = disputesId ?? supersedesId;
+      const target = targetId ? (entries.get(targetId) ?? findHistorical(scope, targetId)) : null;
+      if (targetId && !target) {
+        throw new ResearchSessionError(404, 'research-blackboard-target-not-found');
+      }
       const at = now().toISOString(), previous = entries.get(id);
-      const entry = { id, requestId, category, title, summary, evidence: [...evidence], tags: [...tags], authorSessionId: author.sessionId,
+      const entry = preserveLifecycle({
+        id, requestId, category, title, summary, evidence: [...evidence], tags: [...tags], authorSessionId: author.sessionId,
         authorRole: author.role, ...(author.planId ? { planId: author.planId } : {}), ...(author.taskId ? { taskId: author.taskId } : {}),
-        source: 'explicit', createdAt: previous?.createdAt ?? at, updatedAt: at };
-      if (previous && JSON.stringify(previous) === JSON.stringify({ ...entry, updatedAt: previous.updatedAt })) return structuredClone(previous);
-      return save(root, entries, entry);
+        ...(disputesId ? { disputes: disputesId } : {}), ...(supersedesId ? { supersedes: supersedesId } : {}),
+        source: 'explicit', createdAt: previous?.createdAt ?? at, updatedAt: at,
+      }, previous);
+      const targetAlreadyLinked = !target || (disputesId
+        ? Array.isArray(target.disputedBy) && target.disputedBy.includes(id) && (target.status === 'disputed' || target.status === 'superseded')
+        : target.status === 'superseded' && target.supersededBy === id);
+      if (previous && targetAlreadyLinked && JSON.stringify(previous) === JSON.stringify({ ...entry, updatedAt: previous.updatedAt })) {
+        return structuredClone(previous);
+      }
+      const saved = save(root, entries, entry);
+      if (target) {
+        if (disputesId) {
+          const disputedBy = [...new Set([...(Array.isArray(target.disputedBy) ? target.disputedBy : []), id])];
+          save(root, entries, {
+            ...target,
+            status: target.status === 'superseded' ? 'superseded' : 'disputed',
+            disputedBy,
+            disputedAt: target.disputedAt ?? at,
+          });
+        } else if (supersedesId) {
+          save(root, entries, {
+            ...target,
+            status: 'superseded',
+            supersededBy: id,
+            supersededAt: at,
+          });
+        }
+      }
+      return saved;
     },
     harvest(scope, entry) {
       if (!entry) return;
       const root = scopePath(scope), entries = entriesFor(root), previous = entries.get(entry.id);
       if (previous && previous.updatedAt >= entry.updatedAt) return;
-      save(root, entries, { ...entry, createdAt: previous?.createdAt ?? entry.createdAt });
+      save(root, entries, preserveLifecycle({ ...entry, createdAt: previous?.createdAt ?? entry.createdAt }, previous));
     },
-    snapshot(scope, limit = 20, maxBytes = Infinity, categories) {
+    snapshot(scope, limit = 20, maxBytes = Infinity, categories, options = {}) {
       const merged = new Map(scope ? entriesFor(scopePath(scope)) : []);
       if (scope) for (const entry of historical(scope)) {
         const previous = merged.get(entry.id);
-        if (!previous || entry.updatedAt > previous.updatedAt) merged.set(entry.id, entry);
+        if (!previous) merged.set(entry.id, entry);
+        else if (entry.updatedAt > previous.updatedAt) merged.set(entry.id, preserveLifecycle(entry, previous));
       }
       const rows = [...merged.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
       const counts = { total: rows.length, conclusion: 0, finding: 0, deadEnd: 0, artifact: 0, openQuestion: 0 };
       for (const entry of rows) counts[COUNT_KEY[entry.category]]++;
       const snapshot = { entries: [], counts, updatedAt: rows[0]?.updatedAt ?? null };
-      const selected = (categories ? rows.filter(entry => categories.includes(entry.category)) : rows).slice(0, limit);
+      let filtered = categories ? rows.filter(entry => categories.includes(entry.category)) : rows;
+      if (options?.excludeSuperseded === true) filtered = filtered.filter(entry => entry.status !== 'superseded');
+      const selected = filtered.slice(0, limit);
       if (maxBytes === Infinity) return { ...snapshot, entries: structuredClone(selected) };
       for (const entry of selected) {
         snapshot.entries.push(structuredClone(entry));

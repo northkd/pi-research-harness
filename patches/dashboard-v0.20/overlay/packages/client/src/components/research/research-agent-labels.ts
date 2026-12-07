@@ -28,6 +28,8 @@ const RESEARCH_ROLE_LABELS = new Map([
   ["validation", "数据验证"], ["design", "方案设计"], ["reviewer", "代码审查"],
   ["worker", "执行器"], ["scout", "快速侦察"], ["researcher", "资料调研"],
   ["hpc-mail-courier", "HPC 邮件"], ["evidence-auditor", "证据审计"], ["research-coordinator", "主控协调"],
+  ["research-mainline-supervisor", "主线监督"], ["mainline-supervisor", "主线监督"],
+  ["supervisor", "主线监督"], ["research-supervisor", "主线监督"],
 ]);
 
 export function researchRoleLabel(value?: string | null, fallback?: (role: string) => string): string {

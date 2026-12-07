@@ -2742,6 +2742,7 @@ export async function createServer(config: ServerConfig): Promise<DashboardServe
     spawnStrategy: () => loadConfig().spawnStrategy,
     isResolverActive: identityEnforced,
     onSpawnResult: trackResearchSpawn,
+    autoProvisionSupervisor: process.env.PI_SUPERVISOR_DISABLED !== "1",
   });
   resWorkflowParticipants.setParticipationGuard(researchCollaboration.assertParticipationAllowed);
   // Settings → Access review surface + the one endpoint that can create a

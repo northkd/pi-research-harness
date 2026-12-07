@@ -1,8 +1,8 @@
 {
   "schema": "pi-research-loop.model-policy.v1",
-  "updatedAt": "2026-11-28",
+  "updatedAt": "2026-12-07",
   "provider": "cliproxy",
-  "principle": "三档模型分发原则：智力模型负责顶层理论突破，指挥模型负责宏观规划、监督与对抗审查，工人模型负责高并发工具执行与数值闭环。同档位内额度耗尽时自动找同类型其他模型平替。Claude 模型仅注册不分配角色。",
+  "principle": "三档模型分发原则：智力模型负责顶层理论突破，指挥模型负责宏观规划、监督与对抗审查，工人模型负责高并发工具执行与数值闭环。指挥档按 gpt → glm → claude → gemini 顺位优先，但不限制必须额度耗尽才能使用下一顺位模型。",
   "router": {
     "schema": "pi-research-router-policy.v1",
     "models": [
@@ -15,13 +15,13 @@
       "cliproxy/sqface-deepseek-flash-1017[1m]": "sqface",
       "cliproxy/deepseek-flash[1m]": "official"
     },
-    "primaryTimeoutMs": 15000,
-    "fallbackTimeoutMs": 20000,
+    "primaryTimeoutMs": null,
+    "fallbackTimeoutMs": null,
     "circuitBreakerMs": 60000,
     "maxTokens": null,
     "thinking": { "type": "enabled" },
     "reasoningEffort": "max",
-    "maxAgentTurns": 4,
+    "maxAgentTurns": null,
     "temperature": 0,
     "failOpen": true,
     "smoothAutoApprove": true
@@ -38,12 +38,14 @@
     },
     "commander": {
       "name": "指挥模型",
-      "description": "任务拆解规划、多步方案把控、双盲对抗审查、独立复核与主线监督。额度不足时自动在同档内其余模型平替。",
+      "description": "任务拆解规划、多步方案把控、双盲对抗审查、独立复核与主线监督。按顺位优先但可结合任务特点、负载或跨家族独立复核需要灵活选用同档模型，不要求必须额度耗尽才使用下一顺位。",
       "models": [
         "cliproxy/gpt-6.2-sol(max)[1m]",
-        "cliproxy/gpt-6.1-sol(max)[1m]"
+        "cliproxy/cc-glm-5.3[1m]",
+        "cliproxy/cc-claude-opus-5-5[1m]",
+        "cliproxy/sqface-gemini-4-hydrogen[1m]"
       ],
-      "fallbackNote": "首选 6.2-sol (max)，额度耗尽后切换 6.1-sol (max)。"
+      "fallbackNote": "顺位依次为 gpt-6.2-sol(max)[1m] → cc-glm-5.3[1m] → cc-claude-opus-5-5[1m] → sqface-gemini-4-hydrogen[1m]；不限制必须额度耗尽才能选用下一顺位。"
     },
     "worker": {
       "name": "工人模型",
@@ -69,9 +71,11 @@
         "cliproxy/gpt-6.2-astra(high)[1m]",
         "cliproxy/gpt-6.2-astra(xhigh)[1m]",
         "cliproxy/gpt-6.2-sol(max)[1m]",
-        "cliproxy/gpt-6.1-sol(max)[1m]"
+        "cliproxy/cc-glm-5.3[1m]",
+        "cliproxy/cc-claude-opus-5-5[1m]",
+        "cliproxy/sqface-gemini-4-hydrogen[1m]"
       ],
-      "fallback": "cliproxy/gpt-6.1-sol(max)[1m]"
+      "fallback": "cliproxy/gpt-6.2-sol(max)[1m]"
     },
     "light": {
       "description": "兼容历史 light 定义（对齐 工人模型）",

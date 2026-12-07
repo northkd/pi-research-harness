@@ -37,7 +37,10 @@ const STATUS_LABELS: Record<string, string> = {
   queued: "排队中", started: "已启动", running: "持续执行中", completed: "已结束", failed: "执行告警/失败",
   blocked: "阻塞中", paused: "已暂停", stopped: "已停止", cancelled: "已取消", waiting: "等待流程返回",
   planned: "规划完成", experiments_completed: "实验步骤结束", converged: "评审收敛通过",
-  max_rounds_reached: "达到评审轮次上限", unknown: "未观测"
+  max_rounds_reached: "达到评审轮次上限", unknown: "未观测",
+  provisioning: "启动监督中", monitoring: "巡检监督中", standby: "后台待命",
+  hibernated: "冷休眠", waiting_external: "等待外部计算", escalated: "已上报主控",
+  stalled: "已熔断·需关注", retired: "已退役", disabled: "已暂停",
 };
 
 export function researchStatusLabel(status: string): string {

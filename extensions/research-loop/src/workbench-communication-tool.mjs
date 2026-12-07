@@ -5,7 +5,7 @@ import { createLocalRetirementProbe } from './retirement-probe.mjs';
 
 const ACTIONS = ['send', 'pending', 'ack', 'reply', 'report', 'status', 'blackboard', 'publish_finding'];
 const FIELDS = ['action', 'requestId', 'to', 'kind', 'summary', 'evidence', 'messageId', 'status', 'cursor',
-  'intent', 'title', 'category', 'tags', 'crossPlan', 'limit'];
+  'intent', 'title', 'category', 'tags', 'disputes', 'supersedes', 'crossPlan', 'limit'];
 const PEER_ERRORS = {
   'research-communication-peer-queued': { nextAction: 'send-async-memo-or-contact-parent', message: 'Peer is queued. Send progress or decision to its taskId for deferred delivery, or ask parent for an urgent decision. Queue order remains in force.' },
   'research-communication-peer-ended': { nextAction: 'contact-parent', message: 'Peer has ended. Escalate to parent using the existing scope and a new requestId.' },
@@ -13,6 +13,11 @@ const PEER_ERRORS = {
   'research-communication-peer-settled': { nextAction: 'contact-parent', message: 'This peer request is settled because one assignment or session ended. Escalate unresolved work to parent.' },
 };
 const result = (value, error = false) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], details: value, ...(error ? { isError: true } : {}) });
+const isPersistentSupervisorBinding = binding => {
+  const rs = binding?.researchSession;
+  return !!rs && rs.role === 'research-mainline-supervisor'
+    && !rs.dispatchId && !rs.taskId && rs.dispatcherManaged !== true;
+};
 
 const TRANSIENT_RETRY_DELAYS_MS = [400, 1200];
 const sleepMs = (ms, signal) => new Promise((resolve, reject) => {
@@ -73,11 +78,12 @@ export function registerWorkbenchCommunicationTool(pi, options = {}) {
     promptSnippet: 'Coordinate freely with verified workflow peers across plans. Share important findings on the blackboard and report assignment results to parent.',
     promptGuidelines: [
       'For formal parent-child help, send kind=request to parent; its reply resolves the exact request. HARD RULE: when hitting missing permissions, coordination questions, or temporary/recoverable blockers, send kind=request to parent and pause your turn to stay suspended waiting for parent reply — NEVER prematurely submit report(status="blocked") while awaiting parent resolution.',
-      'Use research_dispatch status peers for the local plan roster. Send to in_progress peers by sessionId or unambiguous taskId, with crossPlan:true for peers on another plan in the verified workflow. Use intent to mark a handoff, challenge, verification, correction, conclusion, question or progress update. Report results to parent.',
+      'Use research_dispatch status peers for the live plan roster (siblings that were queued at startup may now be in_progress). Proactively coordinate directly with peers on shared interfaces, schemas, parameters, cross-checks, or downstream handoffs. Send to in_progress peers by sessionId or unambiguous taskId, with crossPlan:true for peers on another plan in the verified workflow. Use intent to mark a handoff, challenge, verification, correction, conclusion, question or progress update. Report results to parent.',
       'queued peers accept only progress/decision addressed by taskId as deferred notes. They appear at scheduled startup without waking the task or changing the queue. Requests to queued peers and messages to ended peers are refused; ask parent for urgent or unresolved work.',
       'Broadcast progress or decision with action=send. Use to=peers for your plan or to=all-peers for the verified workflow. Each eligible recipient has a separate acknowledgement.',
       'Exchange evidence and questions with verified peers as often as the work requires, across plans as well as within a plan. Follow the existing assignment, scope, read-only and export permissions.',
-      'Use blackboard to read shared findings. Use publish_finding with a title, category, summary and relevant evidence paths to record conclusions, observations, dead ends, artifacts or open questions as they arise.',
+      'Use blackboard to read shared findings. Treat blackboard entries as indexed summaries, verify cited evidence[] files before building on critical claims, and never trust [DISPUTED] entries blindly. Use publish_finding with title, category, summary and evidence paths to record conclusions, observations, dead ends, artifacts or open questions.',
+      'When doubting a prior blackboard entry: (1) inspect its evidence[] files first; (2) escalate to parent via send(to="parent", kind="request", intent="challenge") — or ask the persistent research-mainline-supervisor (crossPlan:true) about prior-plan criteria — rather than reviving ended workers; (3) record the challenge with publish_finding(category="open-question", disputes="<target-entry-id>"); (4) once verified, publish the replacement with publish_finding(..., supersedes="<target-entry-id>") so the outdated entry is marked superseded and excluded from future startup digests.',
       'An unresolved peer request becomes peerSettled when either assignment or session ends. It stays visible for escalation to parent and stops holding retirement. Treat research-communication-peer-settled and research-communication-peer-ended as terminal for that peer exchange.',
       'Keep a stable requestId on retries. Changed content requires a new ID. Do not copy raw transcripts or thinking; send a concise summary and relative evidence references.',
       'Routine progress and partial checkpoints are saved silently; status includes them. Use request for help or a decision requiring action, and report completed/blocked/failed for a result. These actionable messages notify the recipient automatically.',
@@ -93,11 +99,13 @@ export function registerWorkbenchCommunicationTool(pi, options = {}) {
       to: { type: 'string', description: 'parent (default), sessionId or taskId. Use peers for a plan broadcast or all-peers for a workflow broadcast. Broadcasts and queued peer memos accept progress or decision. Report targets parent.' },
       kind: { type: 'string', enum: ['progress', 'request', 'decision'] },
       intent: { type: 'string', enum: ['handoff', 'challenge', 'verify', 'correction', 'conclusion', 'question', 'progress'] },
-      summary: { type: 'string', minLength: 1, maxLength: 4000 },
+      summary: { type: 'string', minLength: 1, maxLength: 16000 },
       evidence: { type: 'array', maxItems: 16, items: { type: 'string', minLength: 1, maxLength: 1024 } },
       title: { type: 'string', minLength: 1, maxLength: 160, description: 'Short title for publish_finding.' },
       category: { type: 'string', enum: ['conclusion', 'finding', 'dead-end', 'artifact', 'open-question'] },
       tags: { type: 'array', maxItems: 12, items: { type: 'string', minLength: 1, maxLength: 64 } },
+      disputes: { type: 'string', minLength: 1, maxLength: 256, description: 'For publish_finding: existing blackboard entry ID challenged by this entry. Marks target status as disputed without deleting history.' },
+      supersedes: { type: 'string', minLength: 1, maxLength: 256, description: 'For publish_finding: existing blackboard entry ID replaced by this verified entry. Marks target status as superseded and excludes it from future startup digests.' },
       crossPlan: { type: 'boolean', description: 'Include other plans in the verified workflow when addressing a peer directly.' },
       limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum number of findings to return from blackboard.' },
       messageId: { type: 'string', description: 'Exact received message for ack/reply.' },
@@ -107,7 +115,14 @@ export function registerWorkbenchCommunicationTool(pi, options = {}) {
     async execute(_id, params, signal, _update, ctx) {
       try {
         const value = await request(ctx, params, signal);
-        if (params.action === 'report' && value.reportReceipt && params.status !== 'partial') retirements.set(ctx.sessionManager.getSessionId(), value.reportReceipt);
+        if (params.action === 'report' && value.reportReceipt && params.status !== 'partial') {
+          let persistentSupervisor = false;
+          try {
+            const binding = await (options.readContext ?? requireWorkbenchRecordContext)(ctx);
+            persistentSupervisor = isPersistentSupervisorBinding(binding);
+          } catch { /* Defer to agent_settled guard if binding lookup is unavailable here. */ }
+          if (!persistentSupervisor) retirements.set(ctx.sessionManager.getSessionId(), value.reportReceipt);
+        }
         return result(value);
       }
       catch (error) {
@@ -128,6 +143,10 @@ export function registerWorkbenchCommunicationTool(pi, options = {}) {
     if (!report || typeof ctx.shutdown !== 'function') return;
     try {
       const binding = await (options.readContext ?? requireWorkbenchRecordContext)(ctx);
+      if (isPersistentSupervisorBinding(binding)) {
+        retirements.delete(id);
+        return;
+      }
       const checked = await checkResearchRetirement(ctx, { settled: true, binding, report,
         probe: options.retirementProbe ?? createLocalRetirementProbe({ request: body => request(ctx, body), reportId: report.id }) });
       if (checked.ready) { retirements.delete(id); ctx.shutdown(); }

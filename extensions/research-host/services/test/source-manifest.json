@@ -3,8 +3,8 @@
     "file": "research-communication-service.mjs",
     "source": "dashboard/node_modules/@blackbelt-technology/pi-dashboard-server/src/res-workflow/research-communication-service.mjs",
     "sourceSha256": "b3e068e047bd1cc8de58fda62903c62ac2c445c2051ecf50c53beea789da0942",
-    "sha256": "c354370fc476ed4d75a49108c7574709da796292db7a16d9bf091ab639ee3d83",
-    "bytes": 33179,
+    "sha256": "9315b0253e8e669edc03029b0a9eb9a69ef2226fbe1aa4403b3409a70ec26a22",
+    "bytes": 47619,
     "exactCopy": false,
     "change": "Supports durable same-plan peer messaging, deferred mailbox binding and request settlement."
   },
@@ -12,8 +12,8 @@
     "file": "research-dispatch-receipts.mjs",
     "source": "dashboard/node_modules/@blackbelt-technology/pi-dashboard-extension/src/research-dispatch-receipts.mjs",
     "sourceSha256": "90b7553bdd123ea2f1e2f1d4403572ce7f423074447d60e5462654ec18c5dd4c",
-    "sha256": "56f2b7b4c951633754cddd24729cfe2f242e0ef33349380e42c1fe09eea4a9cd",
-    "bytes": 2444,
+    "sha256": "ce9b41ef4236b2e87e5b1c28fc3447beff6951fdc8a76fa538c4defffa279293",
+    "bytes": 2535,
     "exactCopy": false,
     "change": "Deduplicates peer wakeups across bridge restarts."
   },
@@ -21,8 +21,8 @@
     "file": "research-session-service.mjs",
     "source": "dashboard/node_modules/@blackbelt-technology/pi-dashboard-server/src/res-workflow/research-session-service.mjs",
     "sourceSha256": "8da88960762cb8a3a3d20b1236cee11abac98b777d8277f921eaaeed6db79f19",
-    "sha256": "cf7cd0da472adb5fd1d158fd13bccdb2a24f8741cbd8885ea39ddffe629281e9",
-    "bytes": 39855,
+    "sha256": "d620631be6f344545d986a82045d8558a6c8124d946e36f4bf73efadc40056df",
+    "bytes": 56241,
     "exactCopy": false,
     "change": "Require actual native registration when explicit host proof is present; preserve uncertainty during preparation/recovery. Session receipts return verified exact child IDs and never replay a spawn. Initial prompts describe same-plan discovery and three-state peer communication."
   },
@@ -30,8 +30,8 @@
     "file": "research-collaboration-service.mjs",
     "source": "dashboard/node_modules/@blackbelt-technology/pi-dashboard-server/src/res-workflow/research-collaboration-service.mjs",
     "sourceSha256": "47f9115c4ed726a49a6b90996763abd6689d206a4d13c99184f2da9a72934056",
-    "sha256": "8397aa3a7f8d1a29216045ce97883e8fc985fe9c9ecd99e03d521517eb9bfc14",
-    "bytes": 39728,
+    "sha256": "b4a0378f25f74619a0057b871c2072cad942e4ccefd7ed98e6b348c459f391f5",
+    "bytes": 41167,
     "exactCopy": false,
     "change": "Includes plan and task topology, registration identifiers and queue state in the operator projection."
   },
@@ -39,8 +39,8 @@
     "file": "research-dispatch-service.mjs",
     "source": "dashboard/node_modules/@blackbelt-technology/pi-dashboard-server/src/res-workflow/research-dispatch-service.mjs",
     "sourceSha256": "73d6cee46942cda60af967530d275d47172914fd1b9db766de1b3c876464119e",
-    "sha256": "43ae59f2c148b1e4266469d4a855354d96141960e215127cb12bc1885ba34435",
-    "bytes": 50763,
+    "sha256": "cfad24ebf6b44432ecae2b024f27ca987f9f6cdb1ebca422c15d3dab463641a6",
+    "bytes": 70917,
     "exactCopy": false,
     "change": "Require actual native registration when explicit host proof is present; preserve uncertainty during preparation/recovery. Session receipts return verified exact child IDs and never replay a spawn. Exposes bounded peer metadata and reconciles dispatch registration and terminal mailbox transitions."
   }

@@ -22,6 +22,12 @@ export class ResearchSessionError extends Error {
   readonly code: string;
 }
 
+export class ResearchSupervisorError extends Error {
+  constructor(statusCode: number, code: string);
+  readonly statusCode: number;
+  readonly code: string;
+}
+
 interface CollaborationService {
   snapshot(access: CollaborationAccess): Promise<unknown>;
   mutate(access: CollaborationAccess, body: Record<string, unknown>, actor: ResearchActor): Promise<unknown>;
@@ -59,6 +65,16 @@ export function createResearchServices(options: object): {
     listForScope?(scope: { cwd: string; ownerKey: string; limit?: number }): unknown[];
   };
   sessions: { create(input: ResearchServiceRequest): Promise<unknown> };
+  supervisor: {
+    handleExtensionEvent(input: ResearchServiceRequest): Promise<unknown>;
+    handleSupervisorReport(input: ResearchServiceRequest): Promise<unknown>;
+    snapshotForScope(scope: { cwd: string; ownerKey: string }, currentTenureId?: string | null): unknown;
+    isActivePersistentSupervisor(sessionId: string): boolean;
+    isHibernatedSupervisor(sessionId: string): boolean;
+    wakeSupervisor(sessionId: string, reason?: string): Promise<boolean>;
+    tick(): Promise<void>;
+    dispose(): void;
+  };
   router: { handle(input: ResearchServiceRequest): Promise<{ status: 'ok'; decisionId: string }> };
   tick(): Promise<unknown>;
   dispose(): void;

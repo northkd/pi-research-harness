@@ -1,6 +1,6 @@
 import type { ResolvedAnalysisModel } from "./strict-model.js";
 import type { InventoryResult } from "./inventory.js";
-import { validateProposal } from "./analysis.js";
+import { parseProposalJson, validateProposal } from "./analysis.js";
 import { createHash } from "node:crypto";
 
 /** SDK boundary is supplied from the selected managed Pi release, never a project package. */
@@ -78,7 +78,7 @@ export async function runReadonlyAdoptionAgent(deps: ReadonlyAdoptionAgentDeps) 
   const model = resolved.model, sender = resolved.runtime.streamSimple.bind(resolved.runtime);
   const pinned = Object.freeze({ provider: resolved.provider, id: resolved.id, fingerprint: resolved.fingerprint, contextWindow: resolved.contextWindow, maxTokens: resolved.maxTokens, baseUrl: resolved.baseUrl });
   const modelIdentity = JSON.stringify([model.provider, model.id, model.api, model.baseUrl, model.contextWindow, model.maxTokens]);
-  const maxTokens = Math.min(resolved.maxTokens, 8192), factory = resolved.agentFactory;
+  const maxTokens = resolved.maxTokens, factory = resolved.agentFactory;
   const own = new AbortController(), signal = AbortSignal.any([deps.signal, own.signal]);
   if (deps.timeoutMs !== undefined && !integer(deps.timeoutMs, 1, limits.overallMs)) fail("analysis-agent-unavailable");
   const duration = deps.timeoutMs ?? limits.overallMs;
@@ -184,7 +184,19 @@ export async function runReadonlyAdoptionAgent(deps: ReadonlyAdoptionAgentDeps) 
         if (selected?.provider !== pinned.provider || selected?.id !== pinned.id) fail("model-configuration-changed-new-consent-required");
         if (correctionRequest !== undefined && progress.requests >= correctionRequest) fail("analysis-agent-output-incomplete");
         const requestBytes = Buffer.byteLength(JSON.stringify(context));
-        if (requestBytes + maxTokens > Math.floor(pinned.contextWindow * 0.8)) fail("model-context-budget-exceeded");
+        const estimateTokens = () => {
+          const messages = Array.isArray(context?.messages) ? context.messages : [];
+          for (let i = messages.length - 1; i >= 0; i--) {
+            const msg = messages[i];
+            if (msg?.role === "assistant" && msg.stopReason !== "aborted" && msg.stopReason !== "error" && msg.usage) {
+              const u = msg.usage;
+              const base = (Number(u.totalTokens) || 0) || ((Number(u.input) || 0) + (Number(u.output) || 0) + (Number(u.cacheRead) || 0) + (Number(u.cacheWrite) || 0));
+              if (base > 0) return base + Math.ceil(Buffer.byteLength(JSON.stringify(messages.slice(i + 1))) / 3);
+            }
+          }
+          return Math.ceil(requestBytes / 3);
+        };
+        if (estimateTokens() >= Math.floor(pinned.contextWindow * 0.9)) fail("model-context-budget-exceeded");
         if (resolved.runtime.getAuth) {
           let auth;
           try { auth = await bounded(resolved.runtime.getAuth(model, { signal })); }
@@ -208,7 +220,8 @@ export async function runReadonlyAdoptionAgent(deps: ReadonlyAdoptionAgentDeps) 
           if (step.done) break;
           const event = step.value;
           if (event?.type === "error") fail("analysis-agent-result-unknown");
-          if (Buffer.byteLength(JSON.stringify(event?.message?.content ?? event?.partial?.content ?? [])) > 128 * 1024) fail("analysis-output-too-large");
+          const streamedContent = event?.message?.content ?? event?.partial?.content ?? [];
+          if (Buffer.byteLength(JSON.stringify(Array.isArray(streamedContent) ? streamedContent.filter((part: any) => part?.type !== "thinking") : streamedContent)) > 128 * 1024) fail("analysis-output-too-large");
           if (event?.type === "done") {
             if (!["stop", "toolUse"].includes(event.message?.stopReason)) fail("analysis-agent-output-incomplete");
             if ((readPhaseClosed || draftStarted) && event.message.content.some((part: any) => part.type === "toolCall")) fail("analysis-agent-tool-budget-or-name-refused");
@@ -231,29 +244,34 @@ export async function runReadonlyAdoptionAgent(deps: ReadonlyAdoptionAgentDeps) 
     return output;
   };
   const readReferences = (): ReadCitationReference[] => sources.filter(source => readIds.has(source.id)).map(source => ({ citationRef: source.citationRef, sourceId: source.id }));
-  function normalizeReadCitations(raw: string): string {
-    let parsed: unknown;
-    try { parsed = JSON.parse(raw.trim().replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```$/, "")); }
-    catch { fail("analysis-output-invalid"); }
+  function normalizeReadCitations(raw: string): { normalized: string; invalidSources: string[] } {
+    const parsed = parseProposalJson(raw);
     if (!plain(parsed) || !Array.isArray(parsed.items)) fail("analysis-output-invalid");
-    const allowed = new Map(readReferences().map(row => [row.citationRef, row.sourceId])); let changed = false;
+    const allowed = new Map(readReferences().map(row => [row.citationRef, row.sourceId]));
+    const invalidSources: string[] = [];
     const items = parsed.items.map(item => {
       if (!plain(item) || !Array.isArray(item.sourceIds)) return item;
       const sourceIds = item.sourceIds.map(value => {
-        if (typeof value === "string" && allowed.has(value)) { changed = true; return allowed.get(value)!; }
-        if (typeof value === "string" && !readIds.has(value)) fail("analysis-output-invalid-source");
+        if (typeof value === "string" && allowed.has(value)) return allowed.get(value)!;
+        if (typeof value === "string" && !readIds.has(value)) invalidSources.push(value);
         return value;
       });
       return { ...item, sourceIds };
     });
-    return changed ? JSON.stringify({ ...parsed, items }) : raw;
+    return { normalized: JSON.stringify({ ...parsed, items }), invalidSources: [...new Set(invalidSources)] };
   }
   async function inspectDraft(message: any) {
     draftStarted = true; await boundary(); await notify("drafting");
     const raw = message.content.filter((part: any) => part.type === "text").map((part: any) => part.text).join("");
     if (!raw || Buffer.byteLength(raw) > 128 * 1024) fail("analysis-output-too-large");
-    let normalizedRaw: string | undefined, validation: AdoptionDraftCandidate["validation"] = "valid";
-    try { normalizedRaw = normalizeReadCitations(raw); validateProposal(normalizedRaw, sources.filter(source => readIds.has(source.id))); }
+    let normalizedRaw: string | undefined, validation: AdoptionDraftCandidate["validation"] = "valid", invalidSourceIds: string[] = [];
+    try {
+      const result = normalizeReadCitations(raw);
+      invalidSourceIds = result.invalidSources;
+      if (invalidSourceIds.length > 0) fail("analysis-output-invalid-source");
+      normalizedRaw = result.normalized;
+      validateProposal(normalizedRaw, sources.filter(source => readIds.has(source.id)));
+    }
     catch (error) { validation = (error as Error)?.message === "analysis-output-invalid-source" ? "invalid-source" : "invalid-output"; }
     await boundary();
     const readRanges = [...readIds].map(sourceId => { const entry = entries.get(sourceId)!; return { sourceId, totalBytes: entry.bytes.length, ranges: entry.ranges.map(([offsetBytes, endOffsetBytes]) => ({ offsetBytes, endOffsetBytes })) }; });
@@ -262,10 +280,17 @@ export async function runReadonlyAdoptionAgent(deps: ReadonlyAdoptionAgentDeps) 
     await boundary();
     if (validation === "valid") { acceptedRaw = normalizedRaw!; return { action: "end" }; }
     draftFailure = validation === "invalid-source" ? "analysis-output-invalid-source" : "analysis-output-invalid";
-    if (validation === "invalid-source" && !correctionUsed && readIds.size > 0) {
+    if (!correctionUsed && readIds.size > 0) {
       correctionUsed = true;
       correctionRequest = progress.requests + 1;
-      validationFeedback = JSON.stringify({ validationError: "analysis-output-invalid-source", instruction: "The previous complete draft cited an unrecognized or unread source. Return a complete corrected JSON draft. Only exact entries in allowedReadReferences may be cited. Do not guess identifiers, silently remove items, or substitute unrelated evidence; state unsupported claims in unresolved. No tools are available. This is the single correction request, not a retry of an unknown provider result.", allowedReadReferences: readReferences() });
+      validationFeedback = JSON.stringify({
+        validationError: draftFailure,
+        ...(invalidSourceIds.length ? { invalidSourceIds } : {}),
+        instruction: validation === "invalid-source"
+          ? `The previous complete draft cited unrecognized or unread source(s): ${invalidSourceIds.join(", ")}. Remove or replace those exact citations. Return only a complete corrected JSON draft. Only exact entries in allowedReadReferences may be cited. Do not guess identifiers, silently remove items, or substitute unrelated evidence; state unsupported claims in unresolved. No tools are available. This is the single correction request, not a retry of an unknown provider result.`
+          : "The previous response was not a valid complete JSON draft matching {summary, objective, successCriteria, unresolved, items:[{text,sourceIds}]}. Return only a concise, complete, valid JSON object now without <thinking> tags or prose outside JSON, citing only exact entries in allowedReadReferences. No tools are available. This is the single correction request, not a retry of an unknown provider result.",
+        allowedReadReferences: readReferences(),
+      });
       return { action: "continue" };
     }
     return { action: "end" };

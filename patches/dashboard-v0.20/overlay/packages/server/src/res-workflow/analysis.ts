@@ -20,18 +20,50 @@ function list(value: unknown, maxItems: number, maxChars: number, required = fal
   return value.map((v) => text(v, maxChars));
 }
 
+export function parseProposalJson(raw: string): Record<string, unknown> {
+  const tryParse = (candidate: string): Record<string, unknown> | undefined => {
+    try {
+      const value = JSON.parse(candidate);
+      return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+    } catch { return undefined; }
+  };
+  const trimmed = raw.trim();
+  const direct = tryParse(trimmed.replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```$/, ""));
+  if (direct) return direct;
+  const fenced = trimmed.match(/```(?:json)?\s*\n([\s\S]*?)\n```/i);
+  if (fenced) {
+    const parsed = tryParse(fenced[1].trim());
+    if (parsed) return parsed;
+  }
+  let depth = 0, start = -1, quoted = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (!depth) {
+      if (ch === "{") { start = i; depth = 1; }
+    } else if (quoted) {
+      if (ch === "\\") i++;
+      else if (ch === '"') quoted = false;
+    } else if (ch === '"') quoted = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        const parsed = tryParse(trimmed.slice(start, i + 1));
+        if (parsed) return parsed;
+      }
+    }
+  }
+  throw new Error("analysis-output-invalid");
+}
+
 export function validateProposal(raw: string, sources: ResWorkflowSource[]): ResWorkflowProposal {
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(raw.trim().replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```$/, ""));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-  } catch { throw new Error("analysis-output-invalid"); }
+  const parsed = parseProposalJson(raw);
   if (!Array.isArray(parsed.items) || !parsed.items.length || parsed.items.length > 30) throw new Error("analysis-output-invalid");
   const ids = new Set(sources.map((source) => source.id));
   const items = parsed.items.map((item: unknown) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("analysis-output-invalid");
     const row = item as Record<string, unknown>;
-    const sourceIds = list(row.sourceIds, 16, 64, true);
+    const sourceIds = list(row.sourceIds, Number.POSITIVE_INFINITY, 64, true);
     if (sourceIds.some((id) => !ids.has(id))) throw new Error("analysis-output-invalid-source");
     return { text: text(row.text, 2000), sourceIds: [...new Set(sourceIds)], unverified: true as const };
   });

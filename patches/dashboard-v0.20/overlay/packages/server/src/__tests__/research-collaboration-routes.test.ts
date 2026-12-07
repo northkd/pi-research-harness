@@ -25,7 +25,7 @@ function write(file: string, value: unknown) {
   fs.writeFileSync(file, JSON.stringify(value) + "\n", { mode: 0o600 });
 }
 
-function fixture() {
+function fixture(opts: { autoProvisionSupervisor?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dashboard-collaboration-"));
   const cwd = path.join(root, "project"), privateDir = path.join(root, "private");
   fs.mkdirSync(cwd);
@@ -60,7 +60,7 @@ function fixture() {
   }
   register("main-a"); register("main-b");
   const app = Fastify();
-  const token = "test-local-token";
+  const token = "synthetic-private-local-credential";
   const verifier = createLocalCredentialVerifier({ token, acceptLegacyToken: true, log: () => {} });
   app.addHook("onRequest", async request => { verifier.stamp(request.raw, { kind: "http", boundAt: 0 }); });
   const spawn = vi.fn(async (_target: string, options: { spawnToken: string }) => {
@@ -80,6 +80,7 @@ function fixture() {
     pendingPrincipalOwnerRegistry: createPendingPrincipalOwnerRegistry(),
     initialPrompts: { enqueue: () => true, remove: () => true }, spawn,
     isResolverActive: () => false, privateDir,
+    autoProvisionSupervisor: opts.autoProvisionSupervisor,
     researchLoopRoot: fileURLToPath(new URL("../../../../../releases/harness-0.20-ee2e0e0/extensions/research-loop", import.meta.url)),
   });
   participants.setParticipationGuard(collaboration.assertParticipationAllowed);
@@ -356,7 +357,7 @@ describe("Dashboard managed collaboration route integration", () => {
       tenureId: firstTenure, origin: "research_session", relation: "dispatch",
     };
     const childFile = f.register("missing-child", provenance);
-    const descendantFile = f.register("missing-grandchild", { ...provenance, parentSessionId: "missing-child", creatorSessionId: "missing-child", spawnToken: "test-child-token" });
+    const descendantFile = f.register("missing-grandchild", { ...provenance, parentSessionId: "missing-child", creatorSessionId: "missing-child", spawnToken: "synthetic-grandchild-token" });
     const original = [childFile, descendantFile].map(file => fs.readFileSync(file, "utf8"));
     await f.mutate({ action: "select-main", sessionId: "main-b" });
     f.sessionManager.remove("missing-child");
@@ -365,5 +366,58 @@ describe("Dashboard managed collaboration route integration", () => {
     expect(state.currentMainSessionId).toBe("main-b");
     expect(state.tenures[0].detachedSessionIds).toEqual(["missing-child", "missing-grandchild"]);
     expect([childFile, descendantFile].map(file => fs.readFileSync(file, "utf8"))).toEqual(original);
+  });
+
+  it("exposes persistent supervision routes with loopback credentials and supervisor-only report_state", async () => {
+    const f = fixture({ autoProvisionSupervisor: true });
+    const state = await f.mutate({ action: "select-main", sessionId: "main-a" });
+    expect(state.supervision).toMatchObject({ enabled: true, mainSessionId: "main-a" });
+    const supId = state.supervision.supervisorSessionId;
+    expect(typeof supId).toBe("string");
+
+    const headers = { "x-pi-local-token": f.token };
+    // Rejects missing local token
+    const unauth = await f.app.inject({
+      method: "POST", url: "/api/res-workflow/supervision/event", remoteAddress: "127.0.0.1",
+      payload: { sessionId: "main-a", eventType: "session_start", payload: {} },
+    });
+    expect(unauth.statusCode).toBe(403);
+
+    // Accepts extension telemetry event from Main Agent
+    const ev = await f.app.inject({
+      method: "POST", url: "/api/res-workflow/supervision/event", remoteAddress: "127.0.0.1", headers,
+      payload: {
+        sessionId: "main-a",
+        eventType: "user_prompt",
+        payload: { promptExcerpt: "请持续监控 HPC 并推进算法开发", hadUserStopIntent: false, goalHermesActive: false },
+      },
+    });
+    expect(ev.statusCode, ev.body).toBe(200);
+    expect(ev.json().persistentSupervisorActive).toBe(true);
+
+    // Rejects spoofed report-state from Main Agent (only persistent supervisor allowed)
+    const spoofedReport = await f.app.inject({
+      method: "POST", url: "/api/res-workflow/supervision/report-state", remoteAddress: "127.0.0.1", headers,
+      payload: { sessionId: "main-a", category: "ON_TRACK", summary: "Spoofed" },
+    });
+    expect(spoofedReport.statusCode).toBe(403);
+
+    // Accepts report-state from persistent supervisor and surfaces it via GET /api/res-workflow/supervision & collaboration snapshot
+    const supReport = await f.app.inject({
+      method: "POST", url: "/api/res-workflow/supervision/report-state", remoteAddress: "127.0.0.1", headers,
+      payload: {
+        sessionId: supId,
+        category: "RESOURCE_EXTERNAL_WAIT",
+        summary: "Waiting for HPC Ba-doping job 4821",
+        externalWaitMinutes: 20,
+        externalWaitReason: "HPC job 4821 running",
+      },
+    });
+    expect(supReport.statusCode, supReport.body).toBe(200);
+    expect(supReport.json().supervision).toMatchObject({ status: "waiting_external", externalWaitReason: "HPC job 4821 running" });
+
+    const getSup = await f.app.inject({ method: "GET", url: `/api/res-workflow/supervision?cwd=${encodeURIComponent(f.cwd)}` });
+    expect(getSup.statusCode).toBe(200);
+    expect(getSup.json().supervision.diagnosis.category).toBe("RESOURCE_EXTERNAL_WAIT");
   });
 });

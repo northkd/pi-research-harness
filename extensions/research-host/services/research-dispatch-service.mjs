@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { ResearchSessionError, RESEARCH_SESSION_LIMITS, RESEARCH_SESSION_STAGES, researchProvenanceOf, validateResearchTasks, readResearchSchedulingPolicy, researchParentConcurrency } from './research-session-service.mjs';
+import { ResearchSessionError, RESEARCH_SESSION_LIMITS, RESEARCH_SESSION_STAGES, researchProvenanceOf, isPersistentSupervisorProvenance, validateResearchTasks, readResearchSchedulingPolicy, researchParentConcurrency } from './research-session-service.mjs';
 import { findingFromReport } from './research-blackboard-service.mjs';
 
 export const RESEARCH_DISPATCH_LIMITS = Object.freeze({ maxTasks: 64, maxConcurrency: 64, maxPlans: 512, maxPlanBytes: 2 * 1024 * 1024, registrationGraceMs: 120_000, receiptRetryMs: 30_000 });
@@ -179,6 +179,8 @@ export function createResearchDispatchService(deps) {
       waitingReason: task.waitingReason ?? null,
       registration: sessionId ? 'registered' : task.launchedAt ? 'pending' : 'not-started',
       sessionId,
+      ...(Array.isArray(task.dependsOn) && task.dependsOn.length ? { dependsOn: [...task.dependsOn] } : {}),
+      ...(typeof task.commHint === 'string' && task.commHint ? { commHint: task.commHint } : {}),
       communicatable: { message: state === 'in_progress' ? true : state === 'queued' ? 'deferred' : false,
         request: state === 'in_progress' } };
   }
@@ -189,8 +191,12 @@ export function createResearchDispatchService(deps) {
         || p.adoptionId !== scope.adoptionId || p.charterHash !== scope.charterHash || !sameTenure(p, scope)
         || (owner ? JSON.stringify([owner.iss, owner.sub]) !== scope.ownerKey : !localOwners.includes(scope.ownerKey))
         || (row.resWorkflow ?? row.pluginRefs?.['res-workflow']?.resWorkflow)?.canonicalCwd !== scope.cwd) return null;
-    const state = ENDED.has(row.status) || Number.isFinite(row.archivedAt) || deps.isSessionCompleted?.(p.spawnToken) ? 'ended' : 'in_progress';
-    return { planId: null, parentSessionId: p.parentSessionId, taskId: null, role: p.role, stage: p.stage, state, rawStatus: state === 'ended' ? 'completed' : 'running',
+    const hibernatedSupervisor = isPersistentSupervisorProvenance(p) && deps.isHibernatedSupervisor?.(row.id) === true;
+    const state = hibernatedSupervisor
+      ? 'in_progress'
+      : (ENDED.has(row.status) || Number.isFinite(row.archivedAt) || deps.isSessionCompleted?.(p.spawnToken) ? 'ended' : 'in_progress');
+    return { planId: null, parentSessionId: p.parentSessionId, taskId: null, role: p.role, stage: p.stage, state,
+      rawStatus: hibernatedSupervisor ? 'hibernated' : (state === 'ended' ? 'completed' : 'running'),
       waitingReason: null, registration: 'registered', sessionId: row.id, communicatable: { message: state === 'in_progress', request: state === 'in_progress' } };
   }
   function listWorkflowPeers(scope, exclude = {}, availableSessions = sessions()) {
@@ -203,8 +209,17 @@ export function createResearchDispatchService(deps) {
         if (peer.state !== 'ended' && peer.sessionId !== exclude.sessionId) roster.push(peer);
       }
     }
-    for (const row of availableSessions) {
-      if (row.id === exclude.sessionId) continue;
+    const seenIds = new Set();
+    const candidates = [...availableSessions];
+    for (const historic of deps.history?.() ?? []) {
+      if (!historic?.id || availableSessions.some(row => row.id === historic.id)) continue;
+      if (isPersistentSupervisorProvenance(researchProvenanceOf(historic)) && deps.isHibernatedSupervisor?.(historic.id) === true) {
+        candidates.push(historic);
+      }
+    }
+    for (const row of candidates) {
+      if (!row?.id || row.id === exclude.sessionId || seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
       const peer = directPeer(row, scope);
       if (peer?.state === 'in_progress') roster.push(peer);
     }
@@ -402,7 +417,16 @@ export function createResearchDispatchService(deps) {
       ...(routerDecision ? { routerDecision } : {}),
       tasks: normalized.map(task => ({ ...task, status: 'queued', requestId: 'dispatch-' + hash(id + ':' + task.id).slice(0, 40) })),
     };
-    return persist(plan);
+    const saved = persist(plan);
+    try {
+      deps.onPlanDispatched?.({
+        scope: saved,
+        plan: saved,
+        parentSessionId: saved.parentSessionId,
+        parentRole: provenance?.role ?? (saved.parentSessionId === saved.rootSessionId ? 'main' : 'coordinator'),
+      });
+    } catch { /* Supervisor telemetry never blocks dispatch admission. */ }
+    return saved;
   }
 
   async function discoverAssignments() {
@@ -580,7 +604,11 @@ export function createResearchDispatchService(deps) {
             const result = await deps.createSession({
               body: { parentSessionId: plan.parentSessionId, role: task.role, task: task.task, stage: task.stage, requestId: task.requestId, ...(plan.readOnly === true ? { readOnly: true } : {}) },
               principal: ownerPrincipal(parent), expiresAt: null,
-              taskContext: { dispatchId: plan.id, taskId: task.id, prerequisiteResults: dependencies.map(row => ({ id: row.id, summary: row.summary, evidence: row.evidence ?? [] })) },
+              taskContext: {
+                dispatchId: plan.id, taskId: task.id,
+                prerequisiteResults: dependencies.map(row => ({ id: row.id, summary: row.summary, evidence: row.evidence ?? [] })),
+                ...(typeof task.commHint === 'string' && task.commHint ? { commHint: task.commHint } : {}),
+              },
             });
             task.status = 'running'; task.spawnToken = result.spawnToken;
             if (result.requestedModel) Object.assign(task, { requestedModel: result.requestedModel, modelTier: result.modelTier });
@@ -820,7 +848,7 @@ export function createResearchDispatchService(deps) {
       // Registered children see the terminal assignment at their next tool gate.
     }
     if (body.action === 'report') {
-      if (!TERMINAL.has(body.status) || !string(body.summary, 4000)) fail(400, 'research-dispatch-report-invalid');
+      if (!TERMINAL.has(body.status) || !string(body.summary, 16000)) fail(400, 'research-dispatch-report-invalid');
       const evidence = body.evidence ?? [];
       if (!Array.isArray(evidence) || evidence.length > 16 || evidence.some(file => !string(file, 1024) || path.isAbsolute(file) || file.split(/[\\/]/).includes('..'))) fail(400, 'research-dispatch-evidence-invalid');
       if (body.status === 'blocked' && deps.hasOpenParentRequest?.(verified.parent.id) === true) fail(409, 'research-dispatch-awaiting-parent-reply');
@@ -843,6 +871,9 @@ export function createResearchDispatchService(deps) {
         persist(plan); // A receipt becomes authoritative before freeing capacity.
       }
       deps.harvestFinding?.(plan, findingFromReport(plan, task));
+      try {
+        deps.onTaskReceipt?.({ scope: plan, plan, task, status: body.status, summary: body.summary });
+      } catch { /* Supervisor telemetry never blocks task receipts. */ }
       await releaseReservation(provenance.spawnToken); // Also retry a previously failed durable pool release.
     }
     await advance();
@@ -860,7 +891,13 @@ export function createResearchDispatchService(deps) {
 
   async function snapshot(verified, requestedPlanId) {
     const own = await visibleOwnPlans(verified);
-    const all = own.filter(plan => plan.kind === 'plan');
+    const parentProv = researchProvenanceOf(verified.parent);
+    const isSupervisorViewer = isPersistentSupervisorProvenance(parentProv);
+    const policy = await readResearchSchedulingPolicy(deps, verified.parent, verified);
+    const all = isSupervisorViewer
+      ? [...plans.values()].filter(plan => plan.kind === 'plan' && scopeMatches(plan, verified)
+          && sameTenure(plan, { tenureId: parentProv?.tenureId ?? policy?.tenureId ?? null }))
+      : own.filter(plan => plan.kind === 'plan');
     // Unlimited sequential research must not turn status into an unbounded
     // download of old evidence bodies. Old plans stay addressable explicitly;
     // the default has every active plan and the latest two terminal plans.
@@ -874,12 +911,11 @@ export function createResearchDispatchService(deps) {
       const ownAssignmentPlan = [...plans.values()].some(plan => plan.kind === 'plan' && plan.id === requestedPlanId && scopeMatches(plan, verified) && plan.tasks.some(task => matchesTask(plan, task, verified.parent)));
       if (!selected.length && !ownAssignmentPlan) fail(404, 'research-dispatch-plan-not-found');
     } else {
-      const recent = all.filter(plan => TERMINAL.has(plan.status)).sort((a, b) => Date.parse(b.updatedAt ?? b.createdAt) - Date.parse(a.updatedAt ?? a.createdAt)).slice(0, 2);
+      const recent = all.filter(plan => TERMINAL.has(plan.status)).sort((a, b) => Date.parse(b.updatedAt ?? b.createdAt) - Date.parse(a.updatedAt ?? a.createdAt)).slice(0, isSupervisorViewer ? 4 : 2);
       selected = [...all.filter(plan => !TERMINAL.has(plan.status)), ...recent];
     }
     const visible = selected.map(plan => publicPlan(plan)), atomic = own.find(plan => plan.kind === 'atomic');
-    const policy = await readResearchSchedulingPolicy(deps, verified.parent, verified);
-    const collaborator = policy?.mainSessionId === verified.parent.id ? null : researchProvenanceOf(verified.parent);
+    const collaborator = policy?.mainSessionId === verified.parent.id ? null : parentProv;
     // A child's exact task can be fetched on demand after its initial prompt
     // was bounded. Never expose an obsolete adoption's task through this scope.
     const brief = collaborator && collaborator.workflowCwd === verified.cwd && collaborator.charterHash === verified.charterHash && collaborator.adoptionId === verified.adoptionId
@@ -893,7 +929,7 @@ export function createResearchDispatchService(deps) {
     const peerContext = policy?.mainSessionId === verified.parent.id ? getMainPeerContext(verified, policy) : getPeerContext(verified.parent.id, verified);
     const peers = peerContext && scopeMatches(peerContext.plan, verified) ? peerContext.peers : [];
     const crossPlanPeers = peerContext?.crossPlanPeers ?? [];
-    return { status: 'ok', tool: 'research_dispatch', sessionId: verified.parent.id, peers: peers.slice(0, 32), omittedPeers: Math.max(0, peers.length - 32), crossPlanPeers: crossPlanPeers.slice(0, 32), omittedCrossPlanPeers: Math.max(0, crossPlanPeers.length - 32), plans: visible, planHistory: { total: all.length, shown: visible.length, counts: historyCounts }, atomicReason: atomic?.reason ?? null, collaborator: !!collaborator, brief, assignment: assignment[0] ?? null, declaredTasks: collaborator?.tasks?.length ?? 0, decisionRequired: !atomic && !all.length, childrenPending: all.some(plan => !TERMINAL.has(plan.status)), awaitingParentReply: deps.hasOpenParentRequest?.(verified.parent.id) === true };
+    return { status: 'ok', tool: 'research_dispatch', sessionId: verified.parent.id, peers: peers.slice(0, 32), omittedPeers: Math.max(0, peers.length - 32), crossPlanPeers: crossPlanPeers.slice(0, 32), omittedCrossPlanPeers: Math.max(0, crossPlanPeers.length - 32), plans: visible, planHistory: { total: all.length, shown: visible.length, counts: historyCounts }, atomicReason: atomic?.reason ?? null, collaborator: !!collaborator, brief, assignment: assignment[0] ?? null, declaredTasks: collaborator?.tasks?.length ?? 0, decisionRequired: isSupervisorViewer ? false : (!atomic && !all.length), childrenPending: isSupervisorViewer ? false : all.some(plan => !TERMINAL.has(plan.status)), awaitingParentReply: deps.hasOpenParentRequest?.(verified.parent.id) === true };
   }
 
   async function manageQueueInternal(input) {

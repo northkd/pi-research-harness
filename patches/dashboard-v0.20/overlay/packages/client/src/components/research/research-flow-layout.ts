@@ -107,7 +107,7 @@ function vertical({ agents, partition }: FlowLayoutInput): PartitionLayout {
 }
 
 const roleGroups: [string, string[]][] = [
-  ["调度与运维", ["主控协调", "项目主控", "HPC 邮件", "HPC 运维"]],
+  ["调度与运维", ["主控协调", "项目主控", "主线监督", "HPC 邮件", "HPC 运维"]],
   ["数值计算", ["数值计算", "数据核对", "数据验证"]],
   ["理论推导", ["理论推导"]],
   ["文献调研", ["文献调研", "资料调研"]],
@@ -122,7 +122,7 @@ function swimlanes({ agents }: FlowLayoutInput, view: Size): PartitionLayout {
   const stageCount = Math.max(...agents.map(agent => agent.layer)) + 1;
   const lanes = new Map<string, FlowAgent[][]>(roleGroups.map(([name]) => [name, Array.from({ length: stageCount }, () => [])]));
   for (const agent of agents) {
-    const name = agent.kind === "main" ? "调度与运维" : laneByRole.get(agent.role) ?? agent.role;
+    const name = agent.kind === "main" || agent.kind === "supervisor" ? "调度与运维" : laneByRole.get(agent.role) ?? agent.role;
     let row = lanes.get(name);
     if (!row) {
       row = Array.from({ length: stageCount }, () => []);
@@ -171,7 +171,7 @@ function swimlanes({ agents }: FlowLayoutInput, view: Size): PartitionLayout {
   return { width, height, positions, bands };
 }
 
-export function layoutFlow(mode: FlowLayoutMode, inputs: FlowLayoutInput[], routerId: string, view: Size): FlowGeometry {
+export function layoutFlow(mode: FlowLayoutMode, inputs: FlowLayoutInput[], routerId: string, view: Size, supervisorIds: readonly string[] = []): FlowGeometry {
   const above = mode === "tb";
   const routeWidth = CARD_WIDTH + 24, routeHeight = CARD_HEIGHT + 38;
   const routeGap = 54;
@@ -197,8 +197,31 @@ export function layoutFlow(mode: FlowLayoutMode, inputs: FlowLayoutInput[], rout
   });
   const entries = frames.map(frame => positions.get(frame.partition.main.id)!);
   const first = entries[0]!, last = entries.at(-1)!;
-  positions.set(routerId, above ? { x: (first.x + last.x) / 2, y: 26 }
-    : { x: 12, y: (first.y + last.y) / 2 });
+  const controlIds = [routerId, ...supervisorIds];
+  if (above) {
+    const stepX = CARD_WIDTH + 18;
+    const totalSpan = CARD_WIDTH + (controlIds.length - 1) * stepX;
+    const centerX = (first.x + last.x) / 2 + CARD_WIDTH / 2;
+    const startX = controlIds.length === 1
+      ? (first.x + last.x) / 2
+      : Math.max(12, centerX - totalSpan / 2);
+    controlIds.forEach((id, index) => {
+      const x = startX + index * stepX;
+      positions.set(id, { x, y: 26 });
+      width = Math.max(width, x + CARD_WIDTH + 12);
+    });
+  } else {
+    const totalSpan = CARD_HEIGHT + (controlIds.length - 1) * CARD_STEP;
+    const centerY = (first.y + last.y) / 2 + CARD_HEIGHT / 2;
+    const startY = controlIds.length === 1
+      ? (first.y + last.y) / 2
+      : Math.max(28, centerY - totalSpan / 2);
+    controlIds.forEach((id, index) => {
+      const y = startY + index * CARD_STEP;
+      positions.set(id, { x: 12, y });
+      height = Math.max(height, y + CARD_HEIGHT + 12);
+    });
+  }
   return { frames, width, height, positions, routeGutters, routing: { x: 0, y: 0, width: above ? width : routeWidth, height: above ? routeHeight : height } };
 }
 
@@ -231,7 +254,8 @@ export function flowEdgePath(edge: FlowEdge, from: Point, to: Point, index: numb
     return `M${from.x} ${fy} C${rail} ${fy},${rail} ${ty},${to.x} ${ty}`;
   }
   const offset = (index % 4 - 1.5) * 5;
-  if (mode === "tb" || (edge.kind !== "route" && Math.abs(dx) < CARD_WIDTH)) {
+  const isControlEdge = edge.kind === "route" || edge.kind === "supervise";
+  if (mode === "tb" || (!isControlEdge && Math.abs(dx) < CARD_WIDTH)) {
     const direction = Math.sign(dy) || 1;
     const start = fy + direction * CARD_HEIGHT / 2, end = ty - direction * CARD_HEIGHT / 2;
     const mid = (start + end) / 2 + offset;

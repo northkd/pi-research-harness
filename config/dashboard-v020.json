@@ -96,7 +96,7 @@
       "baseBlob": null
     },
     "extras/speed-plugin/src/index.tsx": {
-      "sha256": "08ea7c85eb74f895c6860f8c72c7cb8ca9d35f558437792cf9ca1495965496bb",
+      "sha256": "053a6dcf6609dcfcdccee1eefc94e8269cd7d8d75218a2fd6c7e319445c1a5be",
       "baseBlob": null
     },
     "extras/speed-plugin/src/server/__tests__/billing-report.test.ts": {
@@ -756,11 +756,11 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchAgentDetail.tsx": {
-      "sha256": "b5d9395d8b5be72e9e96b053b10bd2426eab02aaffc3fd9bd6ae783faeab1d00",
+      "sha256": "87d9ceba955ac794c3355277e60708130ee46c6b54069b3465f0f8710aea3b0a",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchBlackboardView.tsx": {
-      "sha256": "3264242b0e277f97e7ee2b1fbba7bc75d23dbd7b64e5bd59cbc7dc6dc6adf35e",
+      "sha256": "1a943b83ac05e87dc97989de3adc80b7b1b0d70c2190cc8b2b832b35fb492c87",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchBudgetControls.tsx": {
@@ -784,7 +784,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchCommunicationFeed.tsx": {
-      "sha256": "9592164cca85f08a8c3078b9363f2b9d7090b48bca95ed382b1d62390975f467",
+      "sha256": "56cb91cfcff77090d42a1173a99bf9ef716df25916dbe7d5dc8ac91e60be8aff",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchExecutionPanels.tsx": {
@@ -792,15 +792,15 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchFlowBoard.tsx": {
-      "sha256": "3756d208de82b4e85cf7d310fdae86213cafab487a185b39830164756c57fc03",
+      "sha256": "88c955ac50c74298a7b87c13713b59cc2538068dd9955434d39dde807294b295",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchFlowCanvas.tsx": {
-      "sha256": "b8e0ab3d762772ba106072e9d507ae23fdf1b71607eb11eea8586dbb1ca73c75",
+      "sha256": "36d164e2f58ca728577c7dddc348a0d81a938804d43ee864433e13afb39a7de9",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchFlowCards.tsx": {
-      "sha256": "67fc723960acc30fea97355d46fd6eced626335da47a1e4aeb45c681b8957973",
+      "sha256": "9cf84c9584cfd23d3950c57ecff84bcd473c991c5889368593d990f11984ce90",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchFlowPanels.tsx": {
@@ -808,7 +808,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchFlowWires.tsx": {
-      "sha256": "75f1178af3aad8f36da307d891f4bf6fd279870aaf9887a204f54e8cdc936caa",
+      "sha256": "dc0c7ea8f75468fa35f21a32d05d863d0e95c9ccae566edddf73c0e9c5b1c533",
       "baseBlob": null
     },
     "packages/client/src/components/research/ResearchMainAgentControls.tsx": {
@@ -888,7 +888,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/ResearchBlackboardView.test.tsx": {
-      "sha256": "c9f9dc427c8df1d418bf272f8198b05df80652b0865307694c856239647758d3",
+      "sha256": "35f21e6f3ad5e91330e2ed1584cb144402177d74ee993a7bd7f5968fbd16021b",
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/ResearchBudgetControls.observation.test.tsx": {
@@ -908,7 +908,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/ResearchFlowBoard.test.tsx": {
-      "sha256": "b29f7fedf25efa1014b0687c5562f0d1780ed75333fdc6b43577b77e12de9012",
+      "sha256": "9553c6e5eaaff22dc50cccd17b2ac69128325544e9dc957a0c4522912ba0f01b",
       "baseBlob": null
     },
     "packages/client/src/components/research/__tests__/ResearchOverview.usage.test.tsx": {
@@ -960,7 +960,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/research-agent-labels.ts": {
-      "sha256": "c8052608ae272e43cacdc09c4e4d00b7153066b19b609cbc3c8c8b6f583beee1",
+      "sha256": "80fcdf9c8a223d914e886abe08752b91e8b35ef5903f1586fa88aed20fbd812a",
       "baseBlob": null
     },
     "packages/client/src/components/research/research-canvas-dispatch.tsx": {
@@ -968,23 +968,23 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/research-comm-blackboard.css": {
-      "sha256": "88f91ef084b96f56f5e213ac9f98e28b7d8b498112cef74fad3da7a5e26c6abd",
+      "sha256": "d36665384b8366019b8a063d17c99bac3cf10d9cdacc4c8f183dd56637ab8516",
       "baseBlob": null
     },
     "packages/client/src/components/research/research-flow-board.css": {
-      "sha256": "45c5bf0a11e8535b541ec7a768f03e416aa41535cf8fdec5ddffc7785c8fa4e9",
+      "sha256": "ce202386f5424648c27dd38ef65d79b5179612268c3533a6205020de9c6385b3",
       "baseBlob": null
     },
     "packages/client/src/components/research/research-flow-data.ts": {
-      "sha256": "56dfd3e9bc0e4e5eb37190a97845128d1beeb4bc71dd7c13b62a159581475878",
+      "sha256": "ec58a4c782cce32df6660b73849f4017eb5e8f66e9a1c85bce4a66401e085493",
       "baseBlob": null
     },
     "packages/client/src/components/research/research-flow-graph.ts": {
-      "sha256": "b7214918ee5db333f548b4976de53fecd295d27136418a266ecddf144b4c9592",
+      "sha256": "decd7f5fb884c06ead83b4439ef681aed8c5403ef1787114c58c0d092e733322",
       "baseBlob": null
     },
     "packages/client/src/components/research/research-flow-layout.ts": {
-      "sha256": "8eb6eb47135ec62e0c25f2a49d5998416c4f032673c4f29123e3fda2798d4c2b",
+      "sha256": "c137c177a4c07ef968a507d4f7e222052ab2b5f6aa13a7dc2493659f3c0cffaa",
       "baseBlob": null
     },
     "packages/client/src/components/research/research-plan-topology.ts": {
@@ -1008,7 +1008,7 @@
       "baseBlob": null
     },
     "packages/client/src/components/research/use-research-collaboration.ts": {
-      "sha256": "89964f2696f2865238e36b71ff7924d1b85d6b4636a123b3af92edb79a8b45a4",
+      "sha256": "48b886635109102ced3e6e41b54d0e92b5399e7d185f8a409586ee04bae788bc",
       "baseBlob": null
     },
     "packages/client/src/components/research/use-research-loop-live.ts": {
@@ -2204,7 +2204,7 @@
       "baseBlob": null
     },
     "packages/server/src/__tests__/research-collaboration-routes.test.ts": {
-      "sha256": "498259d7f9ea5c60d033bc7e9ea7f5a2eab30e3e7063da4b768f2bcb7aac8854",
+      "sha256": "403f4200b718a0e04ef976deb5fc124aa6d2f7f02cdacf544c9f4970c3df91a8",
       "baseBlob": null
     },
     "packages/server/src/__tests__/research-role-model-spawn.test.ts": {
@@ -2536,11 +2536,11 @@
       "baseBlob": null
     },
     "packages/server/src/res-workflow/analysis-agent.ts": {
-      "sha256": "74d2e2f691d2221e01418949435453a79fdf925fa2c40a7b01f7199b6ba4e815",
+      "sha256": "00aaf30739b38d5c1f8bf81d766e31de2f4997e1e3768c3f0005fb91f0508e5e",
       "baseBlob": null
     },
     "packages/server/src/res-workflow/analysis.ts": {
-      "sha256": "cb8b7149c9a05a6608052a1853b01d328b49ede4f1219e390d61c1b0c4fc2f53",
+      "sha256": "b4416c0ccf6bac8f1ca6d0f984a577516bc287e09824e3a0be61fbe31a86bbf0",
       "baseBlob": null
     },
     "packages/server/src/res-workflow/full-history-agent-budget.ts": {
@@ -2588,7 +2588,7 @@
       "baseBlob": null
     },
     "packages/server/src/res-workflow/research-child-auto-retire.ts": {
-      "sha256": "375b6e4cf12c3364cf73e44322da51f8e62dabf4ab12b369e23b2fc5fa456bb8",
+      "sha256": "95e82e54b374d299e79c70e0fe586f4164309fef6c11c10a787ed1b510ae1e74",
       "baseBlob": null
     },
     "packages/server/src/res-workflow/research-communication-service.d.mts": {
@@ -2720,7 +2720,7 @@
       "baseBlob": "ffefb6ae35b9cc75d44e5582a74b754a0cac5ad5"
     },
     "packages/server/src/routes/res-workflow-research-session-routes.ts": {
-      "sha256": "d3108d278802ffd197b4c3a23db3a4d258d87d531390215dc5bda3a374f53e70",
+      "sha256": "b9bec96a71c891cfc5c3cd73477cbb4f4cb7f2fa7753b0dac17c51a611ece2c6",
       "baseBlob": null
     },
     "packages/server/src/routes/res-workflow-routes.ts": {
@@ -2752,7 +2752,7 @@
       "baseBlob": null
     },
     "packages/server/src/server.ts": {
-      "sha256": "8f7dd20d3806738b8adab61eb9bc9eab046e455c411a8cb53d7def0c70b15610",
+      "sha256": "5b99aa0ef8614b7001c219f9697ab197f74e0eb24cbd85d17b83088363384301",
       "baseBlob": "ee4f0d47762d85dd6814ffa22f98165a39418f34"
     },
     "packages/server/src/session/__tests__/replay-exit-controller.test.ts": {
@@ -2916,7 +2916,7 @@
       "baseBlob": "7f5d6f16a4f8cf7cb40efb256bcd7667e6a3924f"
     },
     "packages/shared/src/res-workflow.ts": {
-      "sha256": "77507986395b9763427dfa70f9453263f24da117116fa40d607e7c2addc17acf",
+      "sha256": "4d75996a72c016aaab4c414e31d74ffb46269e8ae8a0e4130dbc37494f587752",
       "baseBlob": null
     },
     "packages/shared/src/research-access-mode.ts": {
